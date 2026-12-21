@@ -1,0 +1,25 @@
+import calcite.{AbiError, BlockPos, RegionCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "veinguard", name: "VeinMiner test boundary", version: "0.1.0")
+pub struct VeinGuard {
+    deny: Deny
+    audit: Audit
+}
+
+@on("player_mined")
+pub fn audit(ctx: RegionCtx, e: Event) ! AbiError {
+    let pos = e.get<BlockPos>("pos") else return
+    let op = e.get<i64>("op") else return
+    let origin = e.get<i64>("origin") else return
+    let secondary = e.get<bool>("secondary") else return
+    let tick = try ctx.server_tick()
+    try ctx.log(LOG_LEVEL_INFO, "harvest {tick} {op} {origin} {secondary} {pos.x} {pos.y} {pos.z}")
+}
+
+@on("player_break_check")
+pub fn deny(ctx: RegionCtx, e: Event) ! AbiError {
+    let pos = e.get<BlockPos>("pos") else return
+    if pos.x == 10 and pos.y == 100 and pos.z == 8 { try ctx.event_cancel(true) }
+}

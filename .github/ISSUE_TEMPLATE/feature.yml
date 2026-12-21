@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest a change for players or server owners.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe a specific situation in game or while managing the server.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What should happen?
+      description: Include any new controls or defaults and how they should affect existing worlds.
+    validations:
+      required: true
+  - type: textarea
+    id: checks
+    attributes:
+      label: How could we test it?
+      description: Give an example of the result you would expect.

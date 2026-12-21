@@ -1,0 +1,11 @@
+# VeinMiner appearance. Save as UTF-8 and run /calcite plugin reload veinminer.
+# The display name can contain spaces. It never changes /vm or permission names.
+display_name = "VeinMiner"
+
+# Select the closest available language to each player's client language.
+# Set auto_detect to false to use default_locale for everyone.
+auto_detect = true
+default_locale = "en_us"
+
+# Each entry corresponds to a TOML file in this directory.
+locales = ["en_us", "es_es", "pt_br", "de_de", "fr_fr", "it_it", "nl_nl", "ja_jp", "zh_cn"]

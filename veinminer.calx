@@ -1,0 +1,3500 @@
+import calcite.{STATUS_STALE_HANDLE, Task, FEATURE_SERVICES, AbiError, BlockBox, Entity, EntitySnapshot, GAME_MODE_SURVIVAL, DATA_OWNER_PLAYER, REGISTRY_PARTICLE_TYPE, HAND_MAIN, REGISTRY_SOUND_EVENT, Vec3, BlockPos, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Player, REGISTRY_DATA_COMPONENT_TYPE, RegionCtx, Inventory, REGISTRY_MENU, REGISTRY_ITEM, REGISTRY_ENCHANTMENT, World}
+import calcite.attrs.{io, service_fn, Access, Owner, Priority, config, nbt, on, on_reload, permission, plugin, save, session, task}
+import calcite.kit
+import bundled.{english, template}
+import std.toml.{Toml}
+import calcite.kit.{FileOp, IoResult, toml_int_at, toml_str_at, toml_strs_at, toml_bool_at, Configured, Event, Nbt, CommandInput, Part, arg_spec, arg_text, command_spec, is_command, reply, suggest, TaskOn, Text, config_table, from_bytes, tell, to_bytes}
+import std.nbt.{Tag}
+import std.math.{sin, cos}
+import tool_blocks.{accepts_tool}
+
+@plugin(id: "veinminer", name: "Lux VeinMiner", version: "0.7.1")
+pub struct LuxVeinMiner {
+    config: Config
+    features: Features
+    features_read: FeaturesRead
+    extras: Extras
+    stats: Statistics
+    recent: RecentStats
+    before_wear: BeforeWear
+    capture_wear: CaptureWear
+    preview_notice: PreviewNotice
+    preview_swing: PreviewSwing
+    languages: LanguageFiles
+    language_read: LanguageRead
+    language_written: LanguageWritten
+    rules: Rules
+    policy: MiningPolicy
+    user: UseVein
+    admin: Admin
+    extended: Extended
+    settings: Settings
+    chain: Chain
+    menu: Menu
+    form: FormToken
+    poll_form: PollForm
+    apply_form: ApplyForm
+    started: Started
+    reloaded: Reloaded
+    mined: Mined
+    result: ResultReady
+    step: Advance
+    vm: Vm
+    clicked: Clicked
+    cost: Cost
+    guarded: GuardBreak
+    notice: ReserveNotice
+    quit: Quit
+    adopted: Adopted
+}
+
+// Keep these separate from the established saved records and gameplay file.
+@save(per: Owner.Player)
+pub struct Extras {
+    pub locale: String = ""
+    pub preview: bool = false
+    pub tracking: bool = true
+    pub sounds: bool = true
+    pub volume: i32 = 100
+}
+
+@nbt
+pub struct Preset {
+    pub cap: i32 = 32
+    pub extended: i32 = 32
+    pub instant: bool = true
+    pub interval: i32 = 2
+    pub hunger: bool = false
+    pub cost: i32 = 4
+    pub reserve: i32 = 1
+    pub xp: bool = false
+}
+
+@save(per: Owner.Global)
+pub struct Features {
+    pub base: String = ""
+    pub languages: bool = true
+    pub statistics: bool = true
+    pub preview: bool = true
+    pub presets: bool = true
+    pub preview_limit: i32 = 12
+    pub preview_cooldown: i32 = 30
+    pub particle: String = "minecraft:happy_villager"
+    pub completion: bool = false
+    pub warning_tone: String = "minecraft:block.note_block.pling"
+    pub finish_tone: String = "minecraft:entity.experience_orb.pickup"
+    pub volume: i32 = 65
+    pub pitch: i32 = 130
+    pub profiles: List<Preset> = []
+    pub revision: i64 = 0
+}
+
+fn preset_keys() -> List<String> { return ["survival", "hardcore", "economy"] }
+
+fn feature_keys() -> List<String> {
+    return ["statistics", "preview", "languages", "presets", "preview_limit", "preview_cooldown", "particle",
+        "completion", "warning_tone", "finish_tone", "volume", "pitch"]
+}
+
+fn particles() -> List<String> {
+    return ["minecraft:happy_villager", "minecraft:end_rod", "minecraft:crit", "minecraft:glow", "minecraft:wax_on"]
+}
+
+fn tones() -> List<String> {
+    return ["minecraft:block.note_block.pling", "minecraft:entity.experience_orb.pickup", "minecraft:block.note_block.bell",
+        "minecraft:block.amethyst_block.chime", "minecraft:block.note_block.chime", "minecraft:block.note_block.harp"]
+}
+
+fn int_option(table: LinkedMap<String, Toml>, key: str, low: i32, high: i32, fallback: i32) -> i32 ! String {
+    return i32.wrap((try toml_int_at(table, key, i64(low), i64(high))) ?? i64(fallback))
+}
+
+fn profile(table: LinkedMap<String, Toml>, name: String, defaults: Preset) -> Preset ! String {
+    let section = table.find(name) else return defaults
+    let Toml.Table(m) = section else fail "Expected a table for {name}"
+    for (key, _) in m {
+        if not [String("max_blocks"), "extended_max", "instant", "interval", "hunger", "hunger_cost", "reserve", "instant_xp"].contains(key) { fail "Unknown {name} key {key}" }
+    }
+    var v = defaults
+    v.cap = try int_option(m, "max_blocks", 2, 64, v.cap)
+    v.extended = try int_option(m, "extended_max", 2, 64, v.extended)
+    v.instant = (try toml_bool_at(m, "instant")) ?? v.instant
+    v.interval = try int_option(m, "interval", 1, 20, v.interval)
+    v.hunger = (try toml_bool_at(m, "hunger")) ?? v.hunger
+    v.cost = try int_option(m, "hunger_cost", 1, 16, v.cost)
+    v.reserve = try int_option(m, "reserve", 0, 5, v.reserve)
+    v.xp = (try toml_bool_at(m, "instant_xp")) ?? v.xp
+    if v.extended < v.cap or not [0, 1, 3, 5].contains(v.reserve) { fail "Check caps and reserve for {name}" }
+    return v
+}
+
+fn parse_features(raw: String) -> Features ! String {
+    let table = try config_table(raw)
+    let keys = feature_keys()
+    for (key, _) in table {
+        if not keys.contains(key) and not preset_keys().contains(key) { fail "Unknown feature {key}" }
+    }
+    var f = Features { base: raw.copy() }
+    f.languages = (try toml_bool_at(table, "languages")) ?? true
+    f.statistics = (try toml_bool_at(table, "statistics")) ?? true
+    f.preview = (try toml_bool_at(table, "preview")) ?? true
+    f.presets = (try toml_bool_at(table, "presets")) ?? true
+    f.completion = (try toml_bool_at(table, "completion")) ?? false
+    f.preview_limit = try int_option(table, "preview_limit", 1, 16, 12)
+    f.preview_cooldown = try int_option(table, "preview_cooldown", 10, 200, 30)
+    f.volume = try int_option(table, "volume", 0, 100, 65)
+    f.pitch = try int_option(table, "pitch", 50, 200, 130)
+    if let value = try toml_str_at(table, "particle") { f.particle = value.copy() }
+    if not particles().contains(f.particle) { fail "Unsupported preview particle" }
+    if let value = try toml_str_at(table, "warning_tone") { f.warning_tone = value.copy() }
+    if let value = try toml_str_at(table, "finish_tone") { f.finish_tone = value.copy() }
+    f.profiles = [
+        try profile(table, "survival", Preset()),
+        try profile(table, "hardcore", Preset { cap: 8, extended: 12, instant: false, interval: 5, hunger: true, cost: 2, reserve: 3 }),
+        try profile(table, "economy", Preset { cap: 12, extended: 16, hunger: true, cost: 6, xp: true }),
+    ]
+    return f
+}
+
+@io
+pub fn features_read(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    var raw = String()
+    if r.ok and r.data.len() <= 16384 { raw = r.text() ?? String() }
+    else if not r.ok and r.error == "file not found" {
+        raw = template("features")
+        _ = try kit.file(ctx, FileOp.Write, "features.toml", raw.to_bytes(), LanguageWritten.callback())
+    }
+    if raw.is_empty() { try ctx.log(LOG_LEVEL_WARN, "Unable to load features.toml. Check file size and UTF-8."); return }
+    match parse_features(raw) {
+        ok(next) => {
+            for tone in [next.warning_tone.copy(), next.finish_tone.copy()] {
+                if let err(_) = ctx.id_resolve(REGISTRY_SOUND_EVENT, tone) { try ctx.log(LOG_LEVEL_WARN, "Unknown sound in features.toml: {tone}"); return }
+            }
+            let old = try Features.of(ctx)
+            if old.base != raw {
+                var f = next.copy()
+                f.revision = old.revision + 1
+                try f.put(ctx)
+            }
+            try ctx.log(LOG_LEVEL_INFO, "Feature settings ready.")
+        },
+        err(reason) => { try ctx.log(LOG_LEVEL_WARN, "Keeping previous feature settings. {reason}") },
+    }
+}
+
+fn play_tone(ctx: RegionCtx, p: Player, f: Features, success: bool) ! AbiError {
+    let prefs = try Extras.of(ctx, p)
+    if not prefs.sounds or prefs.volume == 0 or f.volume == 0 { return }
+    let name = if success { f.finish_tone.copy() } else { f.warning_tone.copy() }
+    let ok(sound) = ctx.id_resolve(REGISTRY_SOUND_EVENT, name) else return
+    let ok(location) = ctx.player_location(p) else return
+    let at = Vec3 { x: location.x, y: location.y, z: location.z }
+    let volume = f32.nearest(f64(f.volume * prefs.volume) / 10000.0)
+    let pitch = f32.nearest(f64(f.pitch) / 100.0)
+    if let err(_) = ctx.player_play_sound(p, sound, at, volume, pitch) { return }
+}
+
+@nbt
+pub struct Totals {
+    pub veins: i64 = 0
+    pub blocks: i64 = 0
+    pub largest: i32 = 0
+    pub xp: i64 = 0
+    pub wear: i64 = 0
+    pub missing: i64 = 0
+}
+
+@save(per: Owner.Player)
+pub struct Statistics {
+    pub life: Totals = Totals()
+}
+
+@session(per: Owner.Player)
+pub struct RecentStats {
+    pub session: Totals = Totals()
+    pub last: Totals = Totals()
+    pub origin: i64 = 0
+}
+
+@session(per: Owner.Player)
+pub struct BeforeWear {
+    pub tick: i64 = -1
+    pub slot: u32 = 0
+    pub world: u64 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i32 = 0
+    pub state: u32 = 0
+    pub item: String = ""
+    pub damage: i32 = -1
+}
+
+// Tool damage is cumulative. Sampling the same stack's damage directly
+// excludes repairs applied by XP pickup after player_mined.
+fn damage_sample(ctx: RegionCtx, stack: List<u8>) -> i32 ! AbiError {
+    let value = try component(ctx, stack, "minecraft:damage")
+    if value.is_empty() { return 0 }
+    let Tag.Int(damage) = try from_bytes(value) else return -1
+    return damage
+}
+
+// A read-only break check can't write snapshots. Use the ordinary break event
+// and discard late callbacks, changed tools and stale positions.
+@on("block_break", priority: Priority.Observe)
+pub fn capture_wear(ctx: RegionCtx, e: Event) ! AbiError {
+    if try ctx.event_cancelled() { return }
+    let p = e.player("player") else return
+    let pos = e.get<BlockPos>("pos") else return
+    let state = e.get<u32>("state") else return
+    if not (try Features.of(ctx)).statistics or not (try Extras.of(ctx, p)).tracking { return }
+    let world = (try ctx.player_location(p)).world
+    let ok(current) = ctx.block_get(World { raw: world }, pos) else return
+    if current != state { return }
+    let ok(slot) = ctx.player_selected_slot(p) else return
+    let ok(stack) = ctx.inventory_get(try ctx.player_inventory(p), slot) else return
+    let id = held_id(stack) else return
+    if tool_kind(id) < 0 { return }
+    let ok(damage) = damage_sample(ctx, stack) else return
+    let before = BeforeWear { tick: try ctx.server_tick(), world: world, slot: slot, x: pos.x, y: pos.y, z: pos.z,
+        state: state, item: id.copy(), damage: damage }
+    if let err(_) = before.put(ctx, p) { return }
+}
+
+fn measured_wear(ctx: RegionCtx, p: Player, pos: BlockPos, state: u32, world: u64) -> i32 ! AbiError {
+    let before = try BeforeWear.of(ctx, p)
+    if before.tick != (try ctx.server_tick()) or before.state != state or before.world != world or
+        before.x != pos.x or before.y != pos.y or before.z != pos.z or before.damage < 0 { return -1 }
+    if (try ctx.player_selected_slot(p)) != before.slot { return -1 }
+    let stack = try ctx.inventory_get(try ctx.player_inventory(p), before.slot)
+    let id = held_id(stack) else return -1
+    if id != before.item { return -1 }
+    let after = try damage_sample(ctx, stack)
+    if after < before.damage { return -1 }
+    return after - before.damage
+}
+
+// A regional harvest provides XP before Mending. Only commit the measurement
+// after receiving the matching successful global receipt, including its op.
+fn sample_extra(ctx: RegionCtx, p: Player, e: Event, op: i64, c: Chain, index: usize) ! AbiError {
+    let target = c.queue[usize.wrap(c.count) + index]
+    let xp = (e.get<i32>("xp") ?? 0).max(0)
+    let damage = try measured_wear(ctx, p, target.pos, target.state, c.world)
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("sample", Tag.LongArray([op, c.origin, i64(xp), i64(damage)]))
+    try ctx.data_write(DATA_OWNER_PLAYER, p.raw, LIFETIME_SESSION, "metric_{index}", to_bytes(Tag.Compound(fields)))
+}
+
+fn add_batch(t: mut Totals, first: bool, total: i32, blocks: i32, xp: i64, wear: i64, missing: i64) {
+    if first { t.veins += 1 }
+    t.blocks += i64(blocks)
+    t.largest = t.largest.max(total)
+    t.xp += xp
+    t.wear += wear
+    t.missing += missing
+}
+
+fn record_batch(ctx: RegionCtx, p: Player, c: Chain, count: i32) ! AbiError {
+    if not c.track or count == 0 or not (try Features.of(ctx)).statistics or not (try Extras.of(ctx, p)).tracking { return }
+    let first = c.count == 1
+    var recent = try RecentStats.of(ctx, p)
+    if first { recent.last = Totals(); recent.origin = c.origin }
+    else if recent.origin != c.origin { return }
+    var xp = if first { i64(c.root_xp) } else { 0i64 }
+    var wear = if first { i64(c.root_damage.max(0)) } else { 0i64 }
+    var missing: i64 = if first and c.root_damage < 0 { 1 } else { 0 }
+    for i in 0..usize.wrap(count) {
+        let receipt_data = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, mailbox(c.pending[i]))
+        let Tag.Compound(fields) = try from_bytes(receipt_data) else { missing += 1; continue }
+        let Tag.Long(op) = fields.find("op") else { missing += 1; continue }
+        let raw = try ctx.data_read(DATA_OWNER_PLAYER, p.raw, LIFETIME_SESSION, "metric_{i}")
+        let ok(Tag.Compound(sample)) = from_bytes(raw) else { missing += 1; continue }
+        let Tag.LongArray(values) = sample.find("sample") else { missing += 1; continue }
+        if values.len() != 4 or values[0] != op or values[1] != c.origin { missing += 1; continue }
+        xp += values[2]
+        if values[3] < 0 { missing += 1 } else { wear += values[3] }
+    }
+    let blocks = if first { count + 1 } else { count }
+    let total = c.count + count
+    var stats = try Statistics.of(ctx, p)
+    add_batch(mut stats.life, first, total, blocks, xp, wear, missing)
+    add_batch(mut recent.session, first, total, blocks, xp, wear, missing)
+    add_batch(mut recent.last, first, total, blocks, xp, wear, missing)
+    try stats.put(ctx, p)
+    try recent.put(ctx, p)
+}
+
+// The sole retained preview state is a per-player throttle. No target or queue survives this call.
+@session(per: Owner.Player)
+pub struct PreviewNotice {
+    pub tick: i64 = -1
+}
+
+struct PreviewView {
+    world: World
+    eye: Vec3
+    air: u32
+    cave: u32
+}
+
+struct PreviewHit {
+    pos: BlockPos
+    state: u32
+    at: Vec3
+}
+
+// Fraction along a segment at which it exits this cell, or past the endpoint.
+fn preview_edge(eye: f64, delta: f64, cell: i32) -> f64 {
+    if delta > 0.0 { return (f64(cell) + 1.0 - eye) / delta }
+    if delta < 0.0 { return (f64(cell) - eye) / delta }
+    return 2.0
+}
+
+fn preview_clear(ctx: RegionCtx, view: PreviewView, pos: BlockPos) -> bool {
+    let ok(state) = ctx.block_get(view.world, pos) else return false
+    return state == view.air or state == view.cave
+}
+
+// Trace every crossed voxel, never skipping a thin occluder by sampling at a fixed interval.
+// A failed read, fluid, non-air block or ambiguous corner crossing ends visibility.
+fn preview_trace(ctx: RegionCtx, view: PreviewView, d: Vec3) -> PreviewHit? {
+    let eye = view.eye
+    let length2 = d.x * d.x + d.y * d.y + d.z * d.z
+    if not length2.is_finite() or length2 > 30.25 { return none }
+    var cell = BlockPos { x: i32.saturate(eye.x.floor()), y: i32.saturate(eye.y.floor()), z: i32.saturate(eye.z.floor()) }
+    var t = 0.0
+    for step in 0..12 {
+        let ok(state) = ctx.block_get(view.world, cell) else return none
+        if state != view.air and state != view.cave {
+            if step == 0 or t < 0.001 { return none }
+            // Keep the marker just outside the face, on the viewer's side.
+            let k = t * 0.985
+            let at = Vec3 { x: eye.x + d.x * k, y: eye.y + d.y * k, z: eye.z + d.z * k }
+            return some(PreviewHit { pos: cell, state: state, at: at })
+        }
+        let tx = preview_edge(eye.x, d.x, cell.x)
+        let ty = preview_edge(eye.y, d.y, cell.y)
+        let tz = preview_edge(eye.z, d.z, cell.z)
+        t = tx.min(ty).min(tz)
+        if t > 1.0 or t * t * length2 > 20.25 { return none }
+        let x = tx - t < 0.00000001
+        let y = ty - t < 0.00000001
+        let z = tz - t < 0.00000001
+        if x and y and z { return none }
+        // Centered players looking down an aisle often cross a grid edge exactly.
+        // Require both touching cells to be clear, then step both axes together.
+        var next = cell
+        if x { next.x += if d.x > 0.0 { 1 } else { -1 } }
+        if y { next.y += if d.y > 0.0 { 1 } else { -1 } }
+        if z { next.z += if d.z > 0.0 { 1 } else { -1 } }
+        if x and (y or z) and not preview_clear(ctx, view, BlockPos { x: next.x, y: cell.y, z: cell.z }) { return none }
+        if y and (x or z) and not preview_clear(ctx, view, BlockPos { x: cell.x, y: next.y, z: cell.z }) { return none }
+        if z and (x or y) and not preview_clear(ctx, view, BlockPos { x: cell.x, y: cell.y, z: next.z }) { return none }
+        cell = next
+    }
+    return none
+}
+
+// Java 26.4.1 incorrect_for_*_tool block tags. The pinned SDK does not resolve tag membership.
+fn preview_tier(material: i32, id: String) -> bool {
+    if material >= 5 { return true }
+    if not id.starts_with("minecraft:") { return false }
+    let key = ",{id[10..id.len()]},"
+    if String(",ancient_debris,crying_obsidian,netherite_block,obsidian,respawn_anchor,").contains(key) { return false }
+    if material == 3 { return true }
+    if String(",deepslate_diamond_ore,deepslate_emerald_ore,deepslate_gold_ore,deepslate_redstone_ore,diamond_block,diamond_ore,emerald_block,emerald_ore,gold_block,gold_ore,raw_gold_block,redstone_ore,").contains(key) { return false }
+    if material == 1 or material == 2 { return true }
+    return not String(",chiseled_copper,copper_block,copper_bulb,copper_chest,copper_grate,copper_ore,copper_trapdoor,crafter,cut_copper,cut_copper_slab,cut_copper_stairs,deepslate_copper_ore,deepslate_iron_ore,deepslate_lapis_ore,exposed_chiseled_copper,exposed_copper,exposed_copper_bulb,exposed_copper_chest,exposed_copper_grate,exposed_copper_trapdoor,exposed_cut_copper,exposed_cut_copper_slab,exposed_cut_copper_stairs,exposed_lightning_rod,iron_block,iron_ore,lapis_block,lapis_ore,lightning_rod,oxidized_chiseled_copper,oxidized_copper,oxidized_copper_bulb,oxidized_copper_chest,oxidized_copper_grate,oxidized_copper_trapdoor,oxidized_cut_copper,oxidized_cut_copper_slab,oxidized_cut_copper_stairs,oxidized_lightning_rod,raw_copper_block,raw_iron_block,waxed_chiseled_copper,waxed_copper_block,waxed_copper_bulb,waxed_copper_chest,waxed_copper_grate,waxed_copper_trapdoor,waxed_cut_copper,waxed_cut_copper_slab,waxed_cut_copper_stairs,waxed_exposed_chiseled_copper,waxed_exposed_copper,waxed_exposed_copper_bulb,waxed_exposed_copper_chest,waxed_exposed_copper_grate,waxed_exposed_copper_trapdoor,waxed_exposed_cut_copper,waxed_exposed_cut_copper_slab,waxed_exposed_cut_copper_stairs,waxed_exposed_lightning_rod,waxed_lightning_rod,waxed_oxidized_chiseled_copper,waxed_oxidized_copper,waxed_oxidized_copper_bulb,waxed_oxidized_copper_chest,waxed_oxidized_copper_grate,waxed_oxidized_copper_trapdoor,waxed_oxidized_cut_copper,waxed_oxidized_cut_copper_slab,waxed_oxidized_cut_copper_stairs,waxed_oxidized_lightning_rod,waxed_weathered_chiseled_copper,waxed_weathered_copper,waxed_weathered_copper_bulb,waxed_weathered_copper_chest,waxed_weathered_copper_grate,waxed_weathered_copper_trapdoor,waxed_weathered_cut_copper,waxed_weathered_cut_copper_slab,waxed_weathered_cut_copper_stairs,waxed_weathered_lightning_rod,weathered_chiseled_copper,weathered_copper,weathered_copper_bulb,weathered_copper_chest,weathered_copper_grate,weathered_copper_trapdoor,weathered_cut_copper,weathered_cut_copper_slab,weathered_cut_copper_stairs,weathered_lightning_rod,").contains(key)
+}
+
+// Only confirmed visible neighbors enter this search. A hidden block can neither
+// affect the reported count nor connect a second patch through an opaque wall.
+fn preview_mark(ctx: RegionCtx, p: Player, limit: i32, particle: String) -> i32 ! AbiError {
+    let r = try Rules.of(ctx)
+    if not r.enabled or r.cap < 2 or (try ctx.player_game_mode(p)) != GAME_MODE_SURVIVAL { return 0 }
+    let prefs = try Settings.of(ctx, p)
+    if prefs.mode == "off" { return 0 }
+    let loc = try ctx.player_location(p)
+    let world = World { raw: loc.world }
+    if not allows_world(r, try ctx.world_name(world)) { return 0 }
+    let stack = try held(ctx, p)
+    let id = held_id(stack) else return 0
+    let kind = permitted_tool(id, r, prefs)
+    if kind < 0 or (r.enchant and not (try enchanted(ctx, p))) { return 0 }
+    let raw = try component(ctx, stack, "minecraft:tool")
+    if raw.is_empty() { return 0 }
+    let wear = block_cost(id, some(try from_bytes(raw)))
+    let left = try uses_left(ctx, p)
+    let reserve = prefs.reserve.max(r.reserve)
+    if left <= reserve { return 0 }
+    let cap = limit.min(16).min(prefs.limit).min(try cap_for(ctx, p, r)).min((left - reserve) / wear)
+    if cap < 1 { return 0 }
+    let actor = try ctx.entity_snapshot(try ctx.player_entity(p))
+    if actor.health <= 0.0f32 { return 0 }
+    // Estimate eye height from the sneak flag and standard survival dimensions.
+    let height = if (actor.flags & 2) != 0 { f64(1.27f32) } else { f64(1.62f32) }
+    let eye = Vec3 { x: loc.x, y: loc.y + height, z: loc.z }
+    let view = PreviewView { world: world, eye: eye, air: try ctx.block_state_resolve("minecraft:air"),
+        cave: try ctx.block_state_resolve("minecraft:cave_air") }
+    let yaw = f64(loc.yaw) * 0.017453292519943295
+    let pitch = f64(loc.pitch) * 0.017453292519943295
+    let flat = 4.5 * cos(pitch)
+    let ray = Vec3 { x: -sin(yaw) * flat, y: -4.5 * sin(pitch), z: cos(yaw) * flat }
+    let first = preview_trace(ctx, view, ray) else return 0
+    let root = first.pos
+    let footing = prefs.footing or r.footing
+    if footing and underfoot(root, loc.x, loc.y, loc.z) { return 0 }
+    let name = try block_id(ctx, first.state)
+    var members = List<String>()
+    let material = tool_material(id)
+    for member in family(name, r, kind) {
+        if preview_tier(material, member) { members.push(member.copy()) }
+    }
+    if not members.contains(name) { return 0 }
+    let ok(effect) = ctx.id_resolve(REGISTRY_PARTICLE_TYPE, particle) else return -1
+    var visible: List<PreviewHit> = [first]
+    var seen: List<BlockPos> = [root]
+    var current: usize = 0
+    while current < visible.len() and visible.len() < usize.wrap(cap) {
+        let here = visible[current].pos
+        current += 1
+        for face in 0..6 {
+            if visible.len() >= usize.wrap(cap) { break }
+            var next = here
+            match face {
+                0 => next.x += 1,
+                1 => next.x -= 1,
+                2 => next.y += 1,
+                3 => next.y -= 1,
+                4 => next.z += 1,
+                _ => next.z -= 1,
+            }
+            let x = next.x - root.x
+            let y = next.y - root.y
+            let z = next.z - root.z
+            if x * x + y * y + z * z > r.radius * r.radius { continue }
+            if footing and underfoot(next, loc.x, loc.y, loc.z) { continue }
+            var prior = false
+            for checked in seen {
+                if same(next, checked) { prior = true; break }
+            }
+            if prior { continue }
+            seen.push(next)
+            let delta = Vec3 { x: f64(next.x) + 0.5 - eye.x, y: f64(next.y) + 0.5 - eye.y, z: f64(next.z) + 0.5 - eye.z }
+            let hit = preview_trace(ctx, view, delta) else continue
+            if not same(hit.pos, next) { continue }
+            let ok(block) = block_id(ctx, hit.state) else continue
+            if members.contains(block) { visible.push(hit) }
+        }
+    }
+    for hit in visible {
+        if let err(_) = ctx.player_particles(p, effect, hit.at, Vec3 {}, 2, 0.0f32) { return -1 }
+    }
+    return i32.wrap(visible.len())
+}
+
+fn preview_request(ctx: RegionCtx, p: Player, auto: bool) ! AbiError {
+    let opts = try Features.of(ctx)
+    if auto and (not opts.preview or not (try Extras.of(ctx, p)).preview) { return }
+    if not (try UseVein.check(ctx, p)) { return }
+    if not opts.preview {
+        let l = try language(ctx, p)
+        try tell(ctx, p, error_text(l.t("preview_disabled")))
+        return
+    }
+    let now = try ctx.server_tick()
+    let prior = try PreviewNotice.of(ctx, p)
+    if prior.tick >= 0 and now >= prior.tick and now - prior.tick < i64(opts.preview_cooldown.max(1)) {
+        if not auto {
+            let l = try language(ctx, p)
+            try tell(ctx, p, error_text(l.t("preview_cooldown")))
+        }
+        return
+    }
+    try PreviewNotice { tick: now }.put(ctx, p)
+    let count = try preview_mark(ctx, p, opts.preview_limit, opts.particle)
+    if auto { return }
+    let l = try language(ctx, p)
+    if count < 0 { try tell(ctx, p, error_text(l.t("preview_particles"))); return }
+    if count == 0 { try tell(ctx, p, error_text(l.t("preview_unavailable"))); return }
+    let title = "<aqua>{Text.plain(l.t("preview_title")).markup}"
+    try tell(ctx, p, Text.parse(chat_row([title, chat_field(l, "preview_visible", "{count}")])))
+}
+
+fn preview_vein(ctx: RegionCtx, p: Player) ! AbiError {
+    try preview_request(ctx, p, false)
+}
+
+// A swing supplies no target, so derive it from the same sightline as the command.
+@on("player_swing")
+pub fn preview_swing(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.get<u32>("hand") != some(HAND_MAIN) or e.get<bool>("sneaking") != some(true) { return }
+    if not e.fields.contains(String("item")) { return }
+    let p = e.player("player") else return
+    try preview_request(ctx, p, true)
+}
+
+// UI text is independent of Rules.base. File edits must never reset gameplay.
+@session(per: Owner.Global)
+pub struct LanguageFiles {
+    pub name: String = "VeinMiner"
+    pub fallback: String = "en_us"
+    pub auto: bool = true
+    pub codes: List<String> = ["en_us"]
+    pub index: i32 = -1
+    pub names: List<String> = []
+}
+
+struct Language {
+    name: String
+    entries: LinkedMap<String, Tag>
+}
+
+impl Language {
+    pub fn t(self, key: String) -> String {
+        let value = if let Tag.String(v) = self.entries.find(key) { v.copy() } else { english(key) }
+        return if value.contains("%name%") { value.replace("%name%", self.name) } else { value }
+    }
+}
+
+fn language(ctx: RegionCtx, p: Player) -> Language ! AbiError {
+    let settings = try LanguageFiles.of(ctx)
+    var code = settings.fallback.copy()
+    if settings.auto {
+        let manual = (try Extras.of(ctx, p)).locale
+        if not manual.is_empty() and settings.codes.contains(manual) and (try Features.of(ctx)).languages {
+            code = manual.copy()
+        } else if let ok(client) = ctx.player_locale(p) {
+            let exact = client.to_lower_root().replace("-", "_")
+            if settings.codes.contains(exact) { code = exact.copy() }
+            else {
+                let prefix = exact.split("_")[0].copy()
+                for candidate in settings.codes {
+                    if candidate.starts_with("{prefix}_") { code = candidate.copy(); break }
+                }
+            }
+        }
+    }
+    for candidate in [code.copy(), settings.fallback.copy(), String("en_us")] {
+        if let ok(raw) = ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "lang_{candidate}") {
+            if let ok(Tag.Compound(m)) = from_bytes(raw) {
+                return Language { name: settings.name.copy(), entries: m.copy() }
+            }
+        }
+    }
+    return Language { name: settings.name.copy(), entries: LinkedMap<String, Tag>() }
+}
+
+fn valid_text(value: String, maximum: usize) -> bool {
+    if value.trim().is_empty() or value.len() > maximum or value.contains("§") { return false }
+    for b in value.to_bytes() { if b < 32 or b == 127 { return false } }
+    return true
+}
+
+fn locale_settings(raw: String) -> LanguageFiles ! String {
+    let table = try config_table(raw)
+    for (key, _) in table {
+        if not [String("display_name"), "default_locale", "auto_detect", "locales"].contains(key) { fail "Unknown language setting {key}" }
+    }
+    var state = LanguageFiles()
+    state.name = (try toml_str_at(table, "display_name")) ?? String("VeinMiner")
+    state.fallback = (try toml_str_at(table, "default_locale")) ?? String("en_us")
+    state.auto = (try toml_bool_at(table, "auto_detect")) ?? true
+    state.codes = (try toml_strs_at(table, "locales")) ?? [String("en_us")]
+    if not valid_text(state.name, 64) or state.name.contains("%") { fail "Invalid display_name" }
+    if not state.codes.contains(state.fallback) or not state.codes.contains("en_us") or state.codes.len() > 24 { fail "Include en_us and default_locale in locales (up to 24)" }
+    var seen = List<String>()
+    for code in state.codes {
+        if code.len() < 2 or code.len() > 16 or code == "settings" or code == "features" or seen.contains(code) { fail "Duplicate or invalid locale" }
+        for b in code.to_bytes() {
+            if not ((b >= 97 and b <= 122) or b == 95 or (b >= 48 and b <= 57)) { fail "Invalid locale code" }
+        }
+        seen.push(code.copy())
+    }
+    return state
+}
+
+fn locale_entries(raw: String) -> LinkedMap<String, Tag> ! String {
+    let table = try config_table(raw)
+    var entries = LinkedMap<String, Tag>()
+    for (key, item) in table {
+        let fallback = english(key)
+        if fallback.is_empty() and not key.starts_with("block_minecraft_") { fail "Unknown language key {key}" }
+        let Toml.Str(value) = item else fail "Expected a string at {key}"
+        if not valid_text(value, 320) { fail "Invalid text at {key}" }
+        var rest = value.copy()
+        let parts = fallback.split("%")
+        var i: usize = 1
+        while i < parts.len() {
+            let token = "%{parts[i]}%"
+            if (token != "%name%" and not value.contains(token)) or value.split(token).len() > 2 { fail "Check {token} at {key}" }
+            rest = rest.replace(token, "")
+            i += 2
+        }
+        if rest.contains("%") { fail "Unexpected placeholder at {key}" }
+        if value != fallback { entries.insert(key.copy(), Tag.String(value.copy())) }
+    }
+    return entries
+}
+
+fn load_languages(ctx: GlobalCtx) ! AbiError {
+    var state = try LanguageFiles.of(ctx)
+    state.index = -1
+    state.names.clear()
+    try state.put(ctx)
+    _ = try kit.file(ctx, FileOp.Read, "lang/settings.toml", [], LanguageRead.callback())
+}
+
+@io
+pub fn language_written(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    if not r.ok { try ctx.log(LOG_LEVEL_WARN, "Could not save missing language defaults: {r.error}") }
+}
+
+@io
+pub fn language_read(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    var state = try LanguageFiles.of(ctx)
+    if state.index >= i32.wrap(state.codes.len()) { return }
+    let code = if state.index < 0 { String("settings") } else { state.codes[usize.wrap(state.index)].copy() }
+    let path = "lang/{code}.toml"
+    var raw = String()
+    if r.ok and r.data.len() <= 49152 {
+        raw = r.text() ?? String()
+    } else if not r.ok and r.error == "file not found" {
+        raw = template(code)
+        if not raw.is_empty() { _ = try kit.file(ctx, FileOp.Write, path, raw.to_bytes(), LanguageWritten.callback()) }
+    }
+    if state.index >= 0 { state.names.push(code.copy()) }
+    if raw.is_empty() {
+        try ctx.log(LOG_LEVEL_WARN, "Cannot load {path}. Check file size, UTF-8 and access. {r.error}")
+    } else if state.index < 0 {
+        match locale_settings(raw) {
+            ok(next) => state = next.copy(),
+            err(reason) => { try ctx.log(LOG_LEVEL_WARN, "Keeping previous language settings. {reason}") },
+        }
+    } else {
+        match locale_entries(raw) {
+            ok(entries) => {
+                if let Tag.String(name) = entries.find("language_name") { state.names[usize.wrap(state.index)] = name.copy() }
+                else if code == "en_us" { state.names[usize.wrap(state.index)] = english("language_name") }
+                try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "lang_{code}", to_bytes(Tag.Compound(entries.copy())))
+            },
+            err(reason) => { try ctx.log(LOG_LEVEL_WARN, "Ignoring invalid {path}. {reason}") },
+        }
+    }
+    state.index += 1
+    try state.put(ctx)
+    if state.index < i32.wrap(state.codes.len()) {
+        let next = state.codes[usize.wrap(state.index)].copy()
+        _ = try kit.file(ctx, FileOp.Read, "lang/{next}.toml", [], LanguageRead.callback())
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Language scan complete ({state.index} files).")
+    }
+}
+
+@permission("veinminer.use")
+pub struct UseVein {}
+
+@permission("veinminer.admin", default: Access.Op)
+pub struct Admin {}
+
+@permission("veinminer.extended", default: Access.Nobody)
+pub struct Extended {}
+
+@config
+pub struct Config {
+    /// Allowed materials per tool. Use all, off, or a list like iron,diamond,netherite.
+    pub pickaxes: String = "all"
+    pub axes: String = "all"
+    pub shovels: String = "all"
+    pub hoes: String = "all"
+    pub swords: String = "all"
+    /// Optional lowercase UUID of a plugin administrator. Set only on authenticated servers.
+    pub owner_uuid: String = ""
+    /// Worlds excluded even if worlds is set to *.
+    pub excluded_worlds: List<String> = []
+    pub enabled: bool = true
+    /// Queue a bounded burst. Off uses one block per interval.
+    pub instant: bool = true
+    /// Collect XP from the active vein through vanilla Mending before crediting the rest.
+    pub instant_xp: bool = false
+    /// When enabled, Sneak mode requires holding sneak for the whole vein.
+    pub hold_sneak: bool = false
+    /// Charge one extra food point per hunger_cost successful automatic breaks.
+    pub hunger: bool = false
+    pub hunger_cost: i32 = 4
+    /// Require the optional veinminer:vein_miner enchantment.
+    pub enchant: bool = false
+    /// Minimum protected tool durability points for everyone. Zero respects player choice.
+    pub reserve: i32 = 0
+    pub sound: bool = true
+    pub feedback: bool = true
+    /// Force protection under a player's feet even when their preference is off.
+    pub footing: bool = false
+    /// Exact family strings temporarily disabled without deleting their entries.
+    pub disabled: List<String> = []
+    /// Inclusive limit, from 2 to 64. Players can choose a lower personal limit.
+    pub max_blocks: i32 = 32
+    /// Inclusive cap for players with veinminer.extended.
+    pub extended_max: i32 = 32
+    /// Minimum interval between extra break requests, in ticks (1 to 20).
+    pub interval: i32 = 2
+    /// Maximum Euclidean distance from the origin (1 to 6). Server reach still applies.
+    pub radius: i32 = 6
+    /// World names. Use * alone for all worlds.
+    pub worlds: List<String> = ["*"]
+    /// Each string is one family of comma-separated block IDs. Use exact namespaced IDs.
+    pub families: List<String> = [
+        "minecraft:coal_ore,minecraft:deepslate_coal_ore",
+        "minecraft:copper_ore,minecraft:deepslate_copper_ore",
+        "minecraft:iron_ore,minecraft:deepslate_iron_ore",
+        "minecraft:gold_ore,minecraft:deepslate_gold_ore",
+        "minecraft:diamond_ore,minecraft:deepslate_diamond_ore",
+        "minecraft:lapis_ore,minecraft:deepslate_lapis_ore",
+        "minecraft:redstone_ore,minecraft:deepslate_redstone_ore",
+        "minecraft:emerald_ore,minecraft:deepslate_emerald_ore",
+        "minecraft:nether_gold_ore",
+        "minecraft:nether_quartz_ore",
+        "minecraft:acacia_log",
+        "minecraft:birch_log",
+        "minecraft:cherry_log",
+        "minecraft:dark_oak_log",
+        "minecraft:jungle_log",
+        "minecraft:mangrove_log",
+        "minecraft:oak_log",
+        "minecraft:pale_oak_log",
+        "minecraft:poplar_log",
+        "minecraft:spruce_log",
+        "minecraft:warped_stem",
+        "minecraft:crimson_stem",
+        "minecraft:dirt",
+        "minecraft:grass_block",
+        "minecraft:sand",
+        "minecraft:red_sand",
+        "minecraft:clay",
+        "minecraft:gravel",
+        "minecraft:coarse_dirt",
+        "minecraft:soul_sand",
+        "minecraft:soul_soil",
+        "minecraft:mud",
+        "minecraft:snow_block",
+        "minecraft:hay_block",
+        "minecraft:nether_wart_block",
+        "minecraft:warped_wart_block",
+        "minecraft:moss_block",
+        "minecraft:sculk",
+        "minecraft:sponge",
+        "minecraft:dried_kelp_block",
+        "minecraft:acacia_leaves",
+        "minecraft:azalea_leaves",
+        "minecraft:birch_leaves",
+        "minecraft:cherry_leaves",
+        "minecraft:dark_oak_leaves",
+        "minecraft:flowering_azalea_leaves",
+        "minecraft:jungle_leaves",
+        "minecraft:mangrove_leaves",
+        "minecraft:oak_leaves",
+        "minecraft:orange_poplar_leaves",
+        "minecraft:pale_oak_leaves",
+        "minecraft:red_poplar_leaves",
+        "minecraft:spruce_leaves",
+        "minecraft:yellow_poplar_leaves",
+        "minecraft:cobweb",
+        "minecraft:bamboo",
+        "minecraft:vine",
+        "minecraft:glow_lichen",
+        "minecraft:melon",
+        "minecraft:pumpkin",
+    ]
+    /// Permit minecraft:ancient_debris as a separate family.
+    pub ancient_debris: bool = false
+}
+
+@save(per: Owner.Global)
+pub struct Rules {
+    pub tools: List<i32> = [127, 127, 127, 127, 127]
+    pub owner_uuid: String = ""
+    pub excluded_worlds: List<String> = []
+    pub enabled: bool = true
+    /// Queue a bounded burst. Off uses one block per interval.
+    pub instant: bool = true
+    /// Collect XP from the active vein through vanilla Mending before crediting the rest.
+    pub instant_xp: bool = false
+    /// When enabled, Sneak mode requires holding sneak for the whole vein.
+    pub hold_sneak: bool = false
+    /// Charge one extra food point per hunger_cost successful automatic breaks.
+    pub hunger: bool = false
+    pub hunger_cost: i32 = 4
+    /// Require the optional veinminer:vein_miner enchantment.
+    pub enchant: bool = false
+    /// Minimum protected tool durability points for everyone. Zero respects player choice.
+    pub reserve: i32 = 0
+    pub sound: bool = true
+    pub feedback: bool = true
+    /// Force protection under a player's feet even when their preference is off.
+    pub footing: bool = false
+    /// Exact family strings temporarily disabled without deleting their entries.
+    pub disabled: List<String> = []
+    pub ancient_debris: bool = false
+    pub base: String = ""
+    pub revision: i64 = 0
+    pub cap: i32 = 0
+    pub extended: i32 = 0
+    pub interval: i32 = 2
+    pub radius: i32 = 6
+    pub worlds: List<String> = []
+    pub families: List<String> = []
+}
+
+// Keep the config text, tags and family lists out of secondary callbacks.
+// Rebuild this projection with each rules change in the same transaction.
+@session(per: Owner.Global)
+pub struct MiningPolicy {
+    pub revision: i64 = 0
+    pub enabled: bool = false
+    pub reserve: i32 = 0
+    pub footing: bool = false
+    pub hold_sneak: bool = false
+    pub instant_xp: bool = false
+    pub sound: bool = true
+    pub feedback: bool = true
+}
+
+fn mining_policy(r: Rules) -> MiningPolicy {
+    return MiningPolicy { revision: r.revision, enabled: r.enabled and r.cap >= 2,
+        reserve: r.reserve, footing: r.footing, hold_sneak: r.hold_sneak,
+        instant_xp: r.instant_xp, sound: r.sound, feedback: r.feedback }
+}
+
+fn save_rules(ctx: RegionCtx, r: Rules) ! AbiError {
+    try r.put(ctx)
+    try mining_policy(r).put(ctx)
+}
+
+@save(per: Owner.Player)
+pub struct Settings {
+    pub tools: List<i32> = [127, 127, 127, 127, 127]
+    pub mode: String = "sneak"
+    pub last: String = "sneak"
+    pub limit: i32 = 32
+    pub reserve: i32 = 1
+    pub footing: bool = true
+    pub feedback: bool = true
+}
+
+@save(per: Owner.Player)
+pub struct Cost {
+    pub progress: i32 = 0
+    pub divisor: i32 = 4
+}
+
+fn parse_rules(text: String) -> Rules ! String {
+    let table = try config_table(text.copy())
+    for (key, _) in table {
+        if category(key) < 0 and not [String("max_blocks"), "extended_max", "interval", "radius", "worlds", "families", "ancient_debris", "enabled", "instant", "instant_xp", "hold_sneak", "hunger", "hunger_cost", "reserve", "enchant", "sound", "feedback", "footing", "disabled", "owner_uuid", "excluded_worlds"].contains(key) {
+            fail "Unknown setting {key}"
+        }
+    }
+    let cfg = try Config.config_from_text(text)
+    if cfg.max_blocks < 2 or cfg.max_blocks > 64 or cfg.extended_max < 2 or cfg.extended_max > 64 { fail "Block limits must be 2 to 64" }
+    if cfg.interval < 1 or cfg.interval > 20 or cfg.radius < 1 or cfg.radius > 6 { fail "Interval must be 1 to 20 ticks, radius 1 to 6" }
+    if cfg.worlds.is_empty() or cfg.worlds.len() > 64 or (cfg.worlds.len() > 1 and cfg.worlds.contains("*")) { fail "Invalid world list" }
+    if not cfg.owner_uuid.is_empty() and cfg.owner_uuid.len() != 36 { fail "Expected a full owner UUID" }
+    if cfg.excluded_worlds.len() > 64 or cfg.excluded_worlds.contains("*") { fail "Invalid excluded worlds" }
+    for list in [cfg.worlds.copy(), cfg.excluded_worlds.copy()] {
+        var checked = List<String>()
+        for name in list {
+            if name.is_empty() or name.trim() != name or checked.contains(name) { fail "Invalid or repeated world" }
+            checked.push(name.copy())
+        }
+    }
+    let groups = cfg.families.copy()
+    if groups.len() > 64 { fail "At most 64 ore families" }
+
+    var seen = List<String>()
+    for entry in groups {
+        let ids = entry.split(",")
+        if ids.is_empty() or ids.len() > 16 { fail "Expected 1 to 16 blocks per family" }
+        for id in ids {
+            if not id.contains(":") or id.contains("[") or id.trim() != id or id.is_empty() or seen.contains(id) {
+                fail "Invalid or repeated block {id}"
+            }
+            if id == "minecraft:ancient_debris" { fail "Enable ancient_debris explicitly" }
+            if [String("minecraft:air"), "minecraft:water", "minecraft:lava", "minecraft:cave_air", "minecraft:void_air", "minecraft:bedrock"].contains(id) {
+                fail "Unsafe block {id}"
+            }
+
+            seen.push(id.copy())
+        }
+    }
+    if cfg.hunger_cost < 1 or cfg.hunger_cost > 16 { fail "hunger_cost must be 1 to 16" }
+    if not [0, 1, 3, 5].contains(cfg.reserve) { fail "reserve must be 0, 1, 3 or 5" }
+    var disabled = List<String>()
+    for entry in cfg.disabled {
+        if not groups.contains(entry) or disabled.contains(entry) { fail "Unknown or duplicate disabled family" }
+        disabled.push(entry.copy())
+    }
+    let masks: List<i32> = [try material_mask(cfg.pickaxes), try material_mask(cfg.axes), try material_mask(cfg.shovels), try material_mask(cfg.hoes), try material_mask(cfg.swords)]
+    return Rules { tools: masks, owner_uuid: cfg.owner_uuid.copy(), excluded_worlds: cfg.excluded_worlds.copy(), enabled: cfg.enabled, instant: cfg.instant, instant_xp: cfg.instant_xp, hold_sneak: cfg.hold_sneak, hunger: cfg.hunger, hunger_cost: cfg.hunger_cost,
+        enchant: cfg.enchant, reserve: cfg.reserve, sound: cfg.sound, feedback: cfg.feedback, footing: cfg.footing,
+        ancient_debris: cfg.ancient_debris, disabled: disabled, base: text.copy(), cap: cfg.max_blocks, extended: cfg.extended_max, radius: cfg.radius, interval: cfg.interval, worlds: cfg.worlds.copy(), families: groups }
+}
+
+@on("server_started")
+pub fn started(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try load_rules(ctx)
+    try load_languages(ctx)
+    _ = try kit.file(ctx, FileOp.Read, "features.toml", [], FeaturesRead.callback())
+}
+
+@on_reload
+pub fn reloaded(ctx: GlobalCtx, _previous: String) ! AbiError {
+    try load_rules(ctx)
+    try load_languages(ctx)
+    _ = try kit.file(ctx, FileOp.Read, "features.toml", [], FeaturesRead.callback())
+}
+
+fn validate(ctx: GlobalCtx, text: String) -> Rules ! String {
+    let r = try parse_rules(text)
+    if r.enchant {
+        if let err(_) = ctx.id_resolve(REGISTRY_ENCHANTMENT, "veinminer:vein_miner") { fail "Vein Miner enchantment data is unavailable" }
+    }
+    for group in r.families {
+        for id in group.split(",") {
+            if let err(_) = ctx.block_state_resolve(id.copy()) { fail "Unrecognized block {id}" }
+        }
+    }
+    return r
+}
+
+fn load_rules(ctx: GlobalCtx) ! AbiError {
+    let raw = try ctx.config_read()
+    match validate(ctx, raw) {
+        ok(rules) => {
+            let previous = try Rules.of(ctx)
+            var chosen = if previous.base == raw and previous.cap > 0 { previous.copy() } else { rules.copy() }
+            chosen.owner_uuid = rules.owner_uuid.copy()
+            chosen.revision = previous.revision + 1
+            try chosen.put(ctx)
+            try mining_policy(chosen).put(ctx)
+            try ctx.log(LOG_LEVEL_INFO, "Lux VeinMiner ready. Limit {chosen.cap}, instant {chosen.instant}, interval {chosen.interval} ticks.")
+        },
+        err(reason) => {
+            var current = try Rules.of(ctx)
+            if not current.owner_uuid.is_empty() {
+                current.owner_uuid = ""
+                current.revision += 1
+                try current.put(ctx)
+            }
+            try mining_policy(current).put(ctx)
+            let action = if current.cap == 0 { "Mining disabled" } else { "Keeping previous rules" }
+            try ctx.log(LOG_LEVEL_WARN, "{action}. {reason}")
+        },
+    }
+}
+
+// This file-only grant is scoped to VeinMiner. It never grants server operator status.
+fn is_admin(ctx: RegionCtx, p: Player) -> bool ! AbiError {
+    if try Admin.check(ctx, p) { return true }
+    let wanted = (try Rules.of(ctx)).owner_uuid
+    if wanted.is_empty() { return false }
+    let uuid = try ctx.player_uuid(p)
+    let hex = "0123456789abcdef"
+    var actual = String()
+    for n in 0..32 {
+        if n == 8 or n == 12 or n == 16 or n == 20 { actual.push_str("-") }
+        let half = if n < 16 { uuid.most } else { uuid.least }
+        let index = usize.wrap((half >> u64.wrap(60 - (n % 16) * 4)) & 15)
+        actual.push_str(hex[index..index + 1])
+    }
+    return actual == wanted
+}
+
+fn allows_world(r: Rules, name: String) -> bool {
+    return (r.worlds.contains("*") or r.worlds.contains(name)) and not r.excluded_worlds.contains(name)
+}
+
+fn family(name: String, rules: Rules, kind: i32) -> List<String> {
+    if not accepts_tool(kind, name) { return [] }
+    if name == "minecraft:ancient_debris" and rules.ancient_debris { return [name.copy()] }
+    for group in rules.families {
+        if rules.disabled.contains(group) { continue }
+        let members = group.split(",")
+        if members.contains(name) {
+            var eligible = List<String>()
+            for id in members { if accepts_tool(kind, id) { eligible.push(id.copy()) } }
+            return eligible
+        }
+    }
+    return []
+}
+
+fn block_id(ctx: RegionCtx, state: u32) -> String ! AbiError {
+    let id = try ctx.block_state_name(state)
+    return id.split("[")[0].copy()
+}
+
+fn cap_for(ctx: RegionCtx, p: Player, rules: Rules) -> i32 ! AbiError {
+    if try Extended.check(ctx, p) { return rules.extended }
+    return rules.cap
+}
+
+fn held_id(stack: List<u8>) -> String? {
+    let ok(Tag.Compound(fields)) = from_bytes(stack) else return none
+    let Tag.String(id) = fields.find("id") else return none
+    return some(id.copy())
+}
+
+fn held(ctx: RegionCtx, p: Player) -> List<u8> ! AbiError {
+    let slot = try ctx.player_selected_slot(p)
+    return try ctx.inventory_get(try ctx.player_inventory(p), slot)
+}
+
+fn component(ctx: RegionCtx, stack: List<u8>, id: String) -> List<u8> ! AbiError {
+    let name = try ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, id)
+    return try ctx.item_component(stack, name)
+}
+
+// Guard reads happen before loot, wear and block removal. This callback may
+// query the local entity snapshot but cannot read inventory handles, change
+// session data or send effects. Check the actual held item on every break.
+@on("player_break_check")
+pub fn guard_break(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let ok(mode) = ctx.player_game_mode(p) else return
+    if mode != GAME_MODE_SURVIVAL { return }
+    let ok(rules) = MiningPolicy.of(ctx) else return
+    let prefs = try Settings.of(ctx, p)
+    if let secondary = e.get<bool>("secondary") {
+        if secondary and not (try linked_allowed(ctx, p, e, rules, prefs)) {
+            try ctx.event_cancel(true)
+            return
+        }
+    }
+    if not rules.enabled { return }
+    let reserve = prefs.reserve.max(rules.reserve)
+    if reserve <= 0 { return }
+    let ok(blocked) = reserve_blocks(ctx, p, reserve) else return
+    if blocked { try ctx.event_cancel(true) }
+}
+
+// The pre-break callback can read nearby snapshots but not player_entity.
+fn local_player(ctx: RegionCtx, p: Player) -> EntitySnapshot? ! AbiError {
+    let loc = try ctx.player_location(p)
+    let x = i32.saturate(loc.x.floor())
+    let y = i32.saturate(loc.y.floor())
+    let z = i32.saturate(loc.z.floor())
+    let box = BlockBox { min_x: x, min_y: y, min_z: z, max_x: x, max_y: y, max_z: z }
+    let uuid = try ctx.player_uuid(p)
+    for snap in try ctx.entities_in_box(World { raw: loc.world }, box) {
+        if snap.uuid_most == uuid.most and snap.uuid_least == uuid.least { return some(snap) }
+    }
+    return none
+}
+
+fn reserve_blocks(ctx: RegionCtx, p: Player, reserve: i32) -> bool ! AbiError {
+    let snap = try local_player(ctx, p) else return false
+    let bytes = try ctx.entity_nbt_read(Entity { raw: snap.entity })
+    let Tag.Compound(fields) = try from_bytes(bytes) else return false
+    let Tag.Compound(item) = fields.find("SelectedItem") else return false
+    let Tag.String(id) = item.find("id") else return false
+    var maximum = base_uses(id)
+    if maximum < 0 { return false }
+    var wear = block_cost(id, none)
+    var used = 0
+    if let Tag.Compound(parts) = item.find("components") {
+        if parts.contains("minecraft:unbreakable") or parts.contains("!minecraft:max_damage") or
+            parts.contains("!minecraft:damage") or parts.contains("!minecraft:tool") { return false }
+        if let Tag.Int(custom) = parts.find("minecraft:max_damage") { maximum = custom }
+        if let Tag.Int(damage) = parts.find("minecraft:damage") { used = damage }
+        if let tool = parts.find("minecraft:tool") { wear = block_cost(id, some(tool.copy())) }
+    }
+    return (maximum.max(0) - used.max(0)).max(0) - reserve < wear
+}
+
+// Vanilla 26.4.1 defaults. SelectedItem serializes only changed components.
+// The five rows have one bit for each material, in the display order below.
+fn categories() -> List<String> {
+    return ["pickaxes", "axes", "shovels", "hoes", "swords"]
+}
+
+fn materials() -> List<String> {
+    return ["wooden", "stone", "copper", "iron", "golden", "diamond", "netherite"]
+}
+
+fn bit(i: usize) -> i32 {
+    return 1i32 << u32.wrap(i)
+}
+
+fn category(key: String) -> i32 {
+    let keys = categories()
+    for i in 0..keys.len() { if key == keys[i] { return i32.wrap(i) } }
+    return -1
+}
+
+fn material_mask(value: String) -> i32 ! String {
+    if value == "all" or value == "on" { return 127 }
+    if value == "off" { return 0 }
+    let names = materials()
+    var mask = 0
+    for token in value.split(",") {
+        let label = token.trim()
+        let name = if label == "wood" { String("wooden") } else if label == "gold" { String("golden") } else { label.copy() }
+        var found = false
+        for i in 0..names.len() {
+            if name != names[i] { continue }
+            if (mask & bit(i)) != 0 { fail "Repeated material {name}" }
+            mask = mask | bit(i)
+            found = true
+            break
+        }
+        if not found { fail "Use all, off or a comma-separated list of wooden,stone,copper,iron,golden,diamond,netherite." }
+    }
+    if mask == 0 { fail "Choose a material or off." }
+    return mask
+}
+
+fn material_text(mask: i32) -> String {
+    if mask == 0 { return "off" }
+    if mask == 127 { return "all" }
+    let names = materials()
+    var list = List<String>()
+    for i in 0..names.len() { if (mask & bit(i)) != 0 { list.push(names[i].copy()) } }
+    return list.join(",")
+}
+
+fn chat_field(l: Language, key: String, value: String) -> String {
+    let color = if value == "OFF" { "<red>" } else { "<green>" }
+    let shown = match value {
+        "ON" => l.t("on"),
+        "OFF" => l.t("off"),
+        "Always" => l.t("always"),
+        "Sneak" => l.t("sneak"),
+        "Stopped" => l.t("stopped"),
+        "Instant" => l.t("instant"),
+        "Normal" => l.t("normal"),
+        "All" => l.t("all"),
+        "None" => l.t("none"),
+        _ => value.copy(),
+    }
+    return "<aqua>{Text.plain(l.t(key)).markup}: {color}{Text.plain(shown).markup}"
+}
+
+fn chat_row(fields: List<String>) -> String {
+    return fields.join("<gray> | ")
+}
+
+fn error_text(message: String) -> Text {
+    return Text.parse("<red>{Text.plain(message).markup}")
+}
+
+fn policy_summary(l: Language, owner: List<i32>, personal: List<i32>) -> Text {
+    let keys = categories()
+    var parts = List<String>()
+    for i in 0..keys.len() {
+        let mask = owner[i] & personal[i]
+        var names = List<String>()
+        for material in material_text(mask).split(",") {
+            names.push(if material == "off" { String("OFF") } else { l.t(material) })
+        }
+        parts.push(chat_field(l, keys[i], names.join(", ")))
+    }
+    return Text.parse(chat_row(parts))
+}
+
+fn tool_kind(id: String) -> i32 {
+    if not id.starts_with("minecraft:") { return -1 }
+    let parts = id.split("_")
+    if parts.len() != 2 { return -1 }
+    return match parts[1] {
+        "pickaxe" => 0,
+        "axe" => 1,
+        "shovel" => 2,
+        "hoe" => 3,
+        "sword" => 4,
+        _ => -1,
+    }
+}
+
+fn tool_material(id: String) -> i32 {
+    if tool_kind(id) < 0 { return -1 }
+    let name = id.split("_")[0].replace("minecraft:", "")
+    let names = materials()
+    for i in 0..names.len() { if name == names[i] { return i32.wrap(i) } }
+    return -1
+}
+
+fn permitted_tool(id: String, rules: Rules, prefs: Settings) -> i32 {
+    let kind = tool_kind(id)
+    let material = tool_material(id)
+    if kind < 0 or material < 0 { return -1 }
+    let i = usize.wrap(kind)
+    if (rules.tools[i] & prefs.tools[i] & bit(usize.wrap(material))) == 0 { return -1 }
+    return kind
+}
+
+fn base_uses(id: String) -> i32 {
+    let i = tool_material(id)
+    if i < 0 { return -1 }
+    let values = [59, 131, 190, 250, 32, 1561, 2031]
+    return values[usize.wrap(i)]
+}
+
+fn block_cost(id: String, tool: Tag?) -> i32 {
+    if let Tag.Compound(fields) = tool {
+        if let Tag.Int(cost) = fields.find("damage_per_block") { return cost.max(1) }
+        return 1
+    }
+    return if tool_kind(id) == 4 { 2 } else { 1 }
+}
+
+fn uses_left(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
+    let stack = try held(ctx, p)
+    let id = held_id(stack) else return -1
+    if base_uses(id) < 0 { return -1 }
+    if not (try component(ctx, stack, "minecraft:unbreakable")).is_empty() { return 1000000 }
+    let limit = try component(ctx, stack, "minecraft:max_damage")
+    if limit.is_empty() { return -1 }
+    let Tag.Int(maximum) = try from_bytes(limit) else return -1
+    let raw = try component(ctx, stack, "minecraft:damage")
+    if raw.is_empty() { return maximum }
+    let Tag.Int(damage) = try from_bytes(raw) else return -1
+    return (maximum.max(0) - damage.max(0)).max(0)
+}
+
+fn enchanted(ctx: RegionCtx, p: Player) -> bool ! AbiError {
+    let stack = try held(ctx, p)
+    let ok(Tag.Compound(item)) = from_bytes(stack) else return false
+    let Tag.Compound(parts) = item.find("components") else return false
+    let Tag.Compound(levels) = parts.find("minecraft:enchantments") else return false
+    let Tag.Int(level) = levels.find("veinminer:vein_miner") else return false
+    return level > 0
+}
+
+@session(per: Owner.Player)
+pub struct ReserveNotice {
+    pub tick: i64 = -100
+    pub left: i32 = -1
+}
+
+fn alert(ctx: RegionCtx, p: Player, left: i32, sound: bool) ! AbiError {
+    if left < 0 { return }
+    let now = try ctx.server_tick()
+    let recent = try ReserveNotice.of(ctx, p)
+    if recent.left == left and now >= recent.tick and now - recent.tick < 30 { return }
+    let l = try language(ctx, p)
+    let label = Text.parse("<gold>{Text.plain(l.t("tool_protected")).markup} <gray>| <red>{Text.plain(l.t("durability_left")).markup}: {left} <gray>| <white>{Text.plain(l.t("repair")).markup}")
+    if let err(_) = ctx.player_send(p, try label.component(ctx), true) { return }
+    try ReserveNotice { tick: now, left: left }.put(ctx, p)
+    if not sound { return }
+    try play_tone(ctx, p, try Features.of(ctx), false)
+}
+
+@nbt
+pub struct Candidate {
+    pub pos: BlockPos
+    pub state: u32
+}
+
+// The queue is breadth-first. Only a confirmed prefix may be harvested.
+@session(per: Owner.Player)
+pub struct Chain {
+    pub task_id: u64 = 0
+    pub stopped: i64 = -10
+    pub origin: i64 = 0
+    pub world: u64 = 0
+    pub start: i64 = 0
+    pub pending: List<i64> = []
+    pub track: bool = false
+    pub root_xp: i32 = 0
+    pub root_damage: i32 = -1
+    pub wear: i32 = 1
+    pub food_rate: i32 = 0
+    pub revision: i64 = 0
+    pub instant: bool = true
+    pub expanded: i32 = 0
+    pub sent: i64 = 0
+    pub count: i32 = 0
+    pub cap: i32 = 0
+    pub interval: i32 = 2
+    pub radius: i32 = 6
+    pub family: List<String> = []
+    pub queue: List<Candidate> = []
+    pub distant: List<BlockPos> = []
+}
+
+fn underfoot(pos: BlockPos, x: f64, y: f64, z: f64) -> bool {
+    return f64(pos.y) + 1.0 <= y + 0.001 and f64(pos.y) + 1.0 > y - 1.0 and
+        f64(pos.x) < x + 0.3 and f64(pos.x) + 1.0 > x - 0.3 and
+        f64(pos.z) < z + 0.3 and f64(pos.z) + 1.0 > z - 0.3
+}
+
+fn same(a: BlockPos, b: BlockPos) -> bool {
+    return a.x == b.x and a.y == b.y and a.z == b.z
+}
+
+fn discover(ctx: RegionCtx, c: mut Chain) {
+    let here = c.queue[usize.wrap(c.expanded)].pos
+    c.expanded += 1
+    let root = c.queue[0].pos
+    // Finish the six faces even if the first candidate would fill the cap.
+    // A range miss can free its place. Only submit spends the remaining cap.
+    for i in 0..6 {
+        var pos = here
+        match i {
+            0 => pos.x += 1,
+            1 => pos.x -= 1,
+            2 => pos.y += 1,
+            3 => pos.y -= 1,
+            4 => pos.z += 1,
+            _ => pos.z -= 1,
+        }
+        let dx = pos.x - root.x
+        let dy = pos.y - root.y
+        let dz = pos.z - root.z
+        if dx * dx + dy * dy + dz * dz > c.radius * c.radius { continue }
+        var known = false
+        for prior in c.queue {
+            if same(prior.pos, pos) { known = true; break }
+        }
+        if known { continue }
+        for skipped in c.distant {
+            if same(skipped, pos) { known = true; break }
+        }
+        if known { continue }
+        let ok(state) = ctx.block_get(World { raw: c.world }, pos) else continue
+        let ok(id) = block_id(ctx, state) else continue
+        if c.family.contains(id) { c.queue.push(Candidate { pos: pos, state: state }) }
+    }
+}
+
+// A one-shot callback can be skipped at the host tick cutoff. Keep one
+// player-owned task per active vein. Pending IDs stay in place until their
+// results arrive. A later tick must never resubmit an outstanding request.
+fn save_progress(ctx: RegionCtx, p: Player, c: mut Chain, delay: u32) ! AbiError {
+    if c.task_id == 0 {
+        let captures = Tag.LongArray([i64.wrap(p.raw), c.origin])
+        let ticker = try Advance.after(ctx, TaskOn.Player(p), delay, 1, to_bytes(captures))
+        c.task_id = ticker.raw
+    }
+    try c.put(ctx, p)
+}
+
+fn clear_chain(ctx: RegionCtx, p: Player, c: Chain) ! AbiError {
+    if c.task_id != 0 {
+        if let err(e) = ctx.task_cancel(Task { raw: c.task_id }) {
+            if e.code != STATUS_STALE_HANDLE { fail e }
+        }
+    }
+    try Chain.clear(ctx, p)
+}
+
+fn sneaking(ctx: RegionCtx, p: Player) -> bool ! AbiError {
+    let actor = try ctx.player_entity(p)
+    let snap = try ctx.entity_snapshot(actor)
+    return (snap.flags & 2) != 0
+}
+
+// Ask Calcite to route only this committed harvest through its pickup path.
+// No XP mutation or orb search if the operation cannot be identified.
+fn collect_xp(ctx: RegionCtx, e: Event) ! AbiError {
+    let xp = e.get<i32>("xp") else return
+    if xp > 0 { try ctx.event_set_field("instant_xp", to_bytes(Tag.Byte(1))) }
+}
+
+fn linked_harvest(ctx: RegionCtx, p: Player, e: Event, r: MiningPolicy) ! AbiError {
+    let op = e.get<i64>("op") else return
+    let origin = e.get<i64>("origin") else return
+    let world = e.get<u64>("world") else return
+    let pos = e.get<BlockPos>("pos") else return
+    let state = e.get<u32>("state") else return
+    let c = try Chain.of(ctx, p)
+    if origin <= 0 or op <= 0 or op == origin or c.origin != origin or c.world != world or c.revision != r.revision { return }
+    for i in 0..c.pending.len() {
+        let target = c.queue[usize.wrap(c.count) + i]
+        if target.state == state and same(target.pos, pos) {
+            if r.instant_xp { try collect_xp(ctx, e) }
+            if c.track { if let err(_) = sample_extra(ctx, p, e, op, c, i) { return } }
+            return
+        }
+    }
+}
+
+@on("player_mined")
+pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
+    let secondary = e.get<bool>("secondary") else return
+    let p = e.player("player") else return
+    if secondary {
+        let policy = try MiningPolicy.of(ctx)
+        if policy.enabled { try linked_harvest(ctx, p, e, policy) }
+        return
+    }
+    let rules = try Rules.of(ctx)
+    if not rules.enabled or rules.cap < 2 { return }
+    let prefs = try Settings.of(ctx, p)
+    let reserve = prefs.reserve.max(rules.reserve)
+    let left = try uses_left(ctx, p)
+    if left >= 0 and left <= reserve { try alert(ctx, p, left, rules.sound) }
+    let world = e.get<u64>("world") else return
+    let pos = e.get<BlockPos>("pos") else return
+    let state = e.get<u32>("state") else return
+    let op = e.get<i64>("op") else return
+    let origin = e.get<i64>("origin") else return
+    if op <= 0 or op != origin { return }
+    let prior = try Chain.of(ctx, p)
+    let now = try ctx.server_tick()
+    if now <= prior.stopped + 1 { return }
+    if prior.origin != 0 { try clear_chain(ctx, p, prior) }
+    if left <= reserve or prefs.mode == "off" or not (try UseVein.check(ctx, p)) { return }
+    if prefs.mode == "sneak" and not (try sneaking(ctx, p)) { return }
+    let stack = try held(ctx, p)
+    let id = held_id(stack) else return
+    let kind = permitted_tool(id, rules, prefs)
+    if kind < 0 { return }
+    let raw_tool = try component(ctx, stack, "minecraft:tool")
+    if raw_tool.is_empty() { return }
+    let wear = block_cost(id, some(try from_bytes(raw_tool)))
+    let members = family(try block_id(ctx, state), rules, kind)
+    if members.is_empty() { return }
+    if not allows_world(rules, try ctx.world_name(World { raw: world })) { return }
+    if rules.enchant and not (try enchanted(ctx, p)) { return }
+    let cap = prefs.limit.min(try cap_for(ctx, p, rules))
+    var c = Chain { origin: op, world: world, start: now, count: 1,
+        revision: rules.revision, wear: wear, instant: rules.instant, food_rate: if rules.hunger { rules.hunger_cost } else { 0 },
+        cap: cap, radius: rules.radius, interval: rules.interval,
+        family: members, queue: [Candidate { pos: pos, state: state }] }
+    discover(ctx, mut c)
+    if c.queue.len() <= 1 { return }
+    // The direct harvest is part of a chain only after discovering a neighbor.
+    // A single block, a disabled family or a normal swing keeps vanilla orbs.
+    if rules.instant_xp { try collect_xp(ctx, e) }
+    c.track = (try Features.of(ctx)).statistics and (try Extras.of(ctx, p)).tracking
+    if c.track {
+        c.root_xp = (e.get<i32>("xp") ?? 0).max(0)
+        if let ok(n) = measured_wear(ctx, p, pos, state, world) { c.root_damage = n }
+    }
+    if c.instant { try submit(ctx, p, mut c, prefs, mining_policy(rules), left) }
+    else { try save_progress(ctx, p, mut c, u32.wrap(rules.interval)) }
+}
+
+// Results are global and have no player handle. A bounded mailbox hands the
+// receipt back to the player's next regional task, even after a region move.
+// Check both IDs and the position. An overwritten or missing receipt times out.
+fn mailbox(request: i64) -> String {
+    return "receipt_{request % 512}"
+}
+
+@on("player_break_result")
+pub fn result_ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let request = e.get<i64>("request") else return
+    let origin = e.get<i64>("origin") else return
+    if request <= 0 or origin <= 0 { return }
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, mailbox(request), to_bytes(Tag.Compound(e.fields.copy())))
+}
+
+fn receipt(ctx: RegionCtx, c: Chain, index: usize) -> String? ! AbiError {
+    let bytes = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, mailbox(c.pending[index]))
+    if bytes.is_empty() { return none }
+    let Tag.Compound(m) = try from_bytes(bytes) else return none
+    let Tag.Long(id) = m.find("request") else return none
+    let Tag.Long(origin) = m.find("origin") else return none
+    let Tag.IntArray(pos) = m.find("pos") else return none
+    let Tag.String(reason) = m.find("reason") else return none
+    if id != c.pending[index] or origin != c.origin or pos.len() != 3 { return none }
+    let target = c.queue[usize.wrap(c.count) + index].pos
+    if target.x != pos[0] or target.y != pos[1] or target.z != pos[2] { return none }
+    return some(reason.copy())
+}
+
+fn finish(ctx: RegionCtx, p: Player, c: Chain, note: String) ! AbiError {
+    try clear_chain(ctx, p, c)
+    if c.count == 1 and note == "Complete" { return }
+    let rules = try MiningPolicy.of(ctx)
+    let prefs = try Settings.of(ctx, p)
+    let left = try uses_left(ctx, p)
+    if left >= 0 and left - prefs.reserve.max(rules.reserve) < c.wear and prefs.reserve.max(rules.reserve) > 0 { try alert(ctx, p, left, rules.sound); return }
+    if c.count > 1 and (note == "Complete" or note == "Limit Reached") {
+        let f = try Features.of(ctx)
+        if f.completion { try play_tone(ctx, p, f, true) }
+    }
+    if rules.feedback and prefs.feedback {
+        let l = try language(ctx, p)
+        let color = if note == "Complete" or note == "Limit Reached" { "<green>" } else { "<gold>" }
+        let label = Text.parse(chat_row(["<aqua>{Text.plain(l.name).markup}", chat_field(l, "blocks_mined", "{c.count}"), "{color}{Text.plain(l.t(note.to_lower_root().replace(" ", "_"))).markup}"]))
+        if let err(_) = ctx.player_send(p, try label.component(ctx), true) { return }
+    }
+}
+
+fn reason_text(reason: String) -> String {
+    return match reason {
+        "denied" => String("Protected"),
+        "tool_changed" => String("Tool Changed"),
+        "out_of_reach" => String("Out of Reach"),
+        "stale" => String("Block Changed"),
+        "not_harvestable" => String("Cannot Harvest"),
+        _ => String("Stopped"),
+    }
+}
+
+// The host executes queued requests one by one. An earlier rejection, stale
+// target or missing result closes the rest of that burst before removal.
+fn linked_allowed(ctx: RegionCtx, p: Player, e: Event, r: MiningPolicy, prefs: Settings) -> bool ! AbiError {
+    let c = try Chain.of(ctx, p)
+    let origin = e.get<i64>("origin") else return false
+    if c.origin != origin or c.pending.is_empty() { return true }
+    if c.stopped >= 0 { return false }
+    let pos = e.get<BlockPos>("pos") else return false
+    for i in 0..c.pending.len() {
+        let candidate = c.queue[usize.wrap(c.count) + i]
+        if not same(candidate.pos, pos) { continue }
+        if i > 0 {
+            let prev = try receipt(ctx, c, i - 1) else return false
+            if prev != "mined" { return false }
+        }
+        if not r.enabled or c.revision != r.revision { return false }
+        if r.hold_sneak and prefs.mode == "sneak" {
+            let snap = try local_player(ctx, p) else return false
+            if (snap.flags & 2) == 0 { return false }
+        }
+        if prefs.footing or r.footing {
+            let loc = try ctx.player_location(p)
+            if underfoot(pos, loc.x, loc.y, loc.z) { return false }
+        }
+        return true
+    }
+    return true
+}
+
+fn charge(ctx: RegionCtx, p: Player, rate: i32, n: i32) ! AbiError {
+    if rate <= 0 or n <= 0 { return }
+    var cost = try Cost.of(ctx, p)
+    if rate != cost.divisor { cost = Cost { divisor: rate } }
+    cost.progress += n
+    let points = cost.progress / cost.divisor
+    cost.progress %= cost.divisor
+    if points > 0 {
+        let food = try ctx.player_food(p)
+        let level = (food.food - points).max(0)
+        try ctx.player_set_food(p, level, food.saturation.min(f32.nearest(f64(level))))
+    }
+    try cost.put(ctx, p)
+}
+
+fn submit(ctx: RegionCtx, p: Player, c: mut Chain, prefs: Settings, r: MiningPolicy, left: i32) ! AbiError {
+    let reserve = prefs.reserve.max(r.reserve)
+    if left <= reserve { try finish(ctx, p, c, "Tool Protected"); return }
+    let loc = try ctx.player_location(p)
+    if loc.world != c.world { try finish(ctx, p, c, "World Changed"); return }
+    // Leave room in the tick for the actual guard, harvest and result events.
+    // Even a two-block opening burst can lose the second receipt on stock Calcite.
+    let burst = 1
+    let budget = burst.min((left - reserve) / c.wear.max(1)).min(c.cap - c.count)
+    if budget <= 0 { try finish(ctx, p, c, "Tool Protected"); return }
+    var note = String("Complete")
+    let scan_end = c.expanded + 3
+    for index in 0..budget {
+        let at = usize.wrap(c.count + index)
+        // Only confirmed blocks may connect a branch to the vein. This
+        // prevents mining through a skipped, unreachable block.
+        while c.queue.len() <= at and c.expanded < c.count and c.expanded < scan_end { discover(ctx, mut c) }
+        if at >= c.queue.len() { break }
+        let target = c.queue[at]
+        if (prefs.footing or r.footing) and underfoot(target.pos, loc.x, loc.y, loc.z) {
+            note = "Footing Saved"; break
+        }
+        let ok(request) = ctx.try_break_as_player(p, World { raw: c.world }, target.pos, target.state, c.origin) else {
+            note = "Block Changed or Unavailable"; break
+        }
+        c.pending.push(request)
+    }
+    if c.pending.is_empty() {
+        if note == "Complete" and c.expanded < c.count {
+            try save_progress(ctx, p, mut c, 1)
+            return
+        }
+        if note == "Complete" and not c.distant.is_empty() { note = "Out of Reach" }
+        try finish(ctx, p, c, note)
+        return
+    }
+    c.sent = try ctx.server_tick()
+    try save_progress(ctx, p, mut c, 1)
+}
+
+@task
+pub fn advance(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let Tag.LongArray(ids) = try from_bytes(captures) else return
+    if ids.len() != 2 { return }
+    let p = Player { raw: u64.wrap(ids[0]) }
+    var c = try Chain.of(ctx, p)
+    if c.origin != ids[1] or c.origin == 0 { return }
+    let now = try ctx.server_tick()
+    if c.pending.is_empty() and not c.instant and c.stopped < 0 and now >= c.sent and now - c.sent < i64(c.interval) and now - c.start < 200 { return }
+    let r = try MiningPolicy.of(ctx)
+    if not c.pending.is_empty() {
+        var successes = 0
+        var note = String()
+        for i in 0..c.pending.len() {
+            let reason = try receipt(ctx, c, i) else {
+                if now - c.sent < 24 { return }
+                note = "No Confirmation"; break
+            }
+            if reason != "mined" {
+                note = reason_text(reason)
+                if reason == "denied" and r.hold_sneak and (try Settings.of(ctx, p)).mode == "sneak" and not (try sneaking(ctx, p)) {
+                    note = "Stopped"
+                }
+                break
+            }
+            successes += 1
+        }
+        if c.track and successes > 0 {
+            if let err(_) = record_batch(ctx, p, c, successes) { c.track = false }
+        }
+        c.count += successes
+        c.pending.clear()
+        try charge(ctx, p, c.food_rate, successes)
+        if c.stopped >= 0 { try clear_chain(ctx, p, c); return }
+        // Only a confirmed range miss can skip a target. A denied,
+        // changed or unconfirmed break always stops the chain.
+        if note == "Out of Reach" and c.distant.len() < 64 {
+            let missed = c.queue.remove(usize.wrap(c.count))
+            c.distant.push(missed.pos)
+            note = ""
+        }
+        if not note.is_empty() { try finish(ctx, p, c, note); return }
+        if c.count >= c.cap { try finish(ctx, p, c, "Limit Reached"); return }
+    }
+    if c.stopped >= 0 { try clear_chain(ctx, p, c); return }
+    if now < c.start or now - c.start >= 200 { try finish(ctx, p, c, "Expired"); return }
+    let prefs = try Settings.of(ctx, p)
+    if not r.enabled or r.revision != c.revision or prefs.mode == "off" or not (try UseVein.check(ctx, p)) {
+        try finish(ctx, p, c, "Stopped"); return
+    }
+    if r.hold_sneak and prefs.mode == "sneak" and not (try sneaking(ctx, p)) { try finish(ctx, p, c, "Stopped"); return }
+    if not c.instant and c.sent != 0 and now - c.sent < i64(c.interval) {
+        try c.put(ctx, p); return
+    }
+    try submit(ctx, p, mut c, prefs, r, try uses_left(ctx, p))
+}
+
+fn display_mode(mode: String) -> String {
+    return if mode == "always" { String("Always") } else if mode == "off" { String("OFF") } else { String("Sneak") }
+}
+
+fn status(ctx: RegionCtx, p: Player) ! AbiError {
+    let l = try language(ctx, p)
+    let s = try Settings.of(ctx, p)
+    let r = try Rules.of(ctx)
+    let cap = try cap_for(ctx, p, r)
+    let reserve = s.reserve.max(r.reserve)
+    let uses = if reserve == 0 { String("OFF") } else { "{reserve}" }
+    let row = chat_row([
+        chat_field(l, "mode", display_mode(s.mode)),
+        chat_field(l, "limit", "{s.limit.min(cap)}"),
+        chat_field(l, "reserve", uses),
+        chat_field(l, "footing", yes_no(s.footing or r.footing)),
+        chat_field(l, "feedback", yes_no(s.feedback and r.feedback)),
+        chat_field(l, "server_cap", "{cap}"),
+    ])
+    try tell(ctx, p, Text.parse(row))
+}
+
+fn choice(arg: String, current: i32, low: i32, high: i32) -> i32 {
+    if arg == "next" { return if current >= high { low } else { current + 1 } }
+    if arg == "prev" { return if current <= low { high } else { current - 1 } }
+    let n = i32.parse(arg) else return -1
+    return if n >= low and n <= high { n } else { -1 }
+}
+
+fn reserve_choice(arg: String, current: i32) -> i32 {
+    if arg == "next" { return match current { 0 => 1, 1 => 3, 3 => 5, _ => 0 } }
+    if arg == "prev" { return match current { 0 => 5, 5 => 3, 3 => 1, _ => 0 } }
+    return match arg { "0" => 0, "1" => 1, "3" => 3, "5" => 5, _ => -1 }
+}
+
+fn flag(arg: String, current: bool) -> bool {
+    return if arg == "next" or arg == "prev" { not current } else { arg == "on" }
+}
+
+fn change_player(ctx: RegionCtx, p: Player, key: String, arg: String) ! AbiError {
+    let l = try language(ctx, p)
+    if not (try UseVein.check(ctx, p)) { return }
+    var s = try Settings.of(ctx, p)
+    let r = try Rules.of(ctx)
+    let cap = try cap_for(ctx, p, r)
+    let cycle = arg == "next" or arg == "prev"
+    match key {
+        "stop" => {
+            var cancelled = try Chain.of(ctx, p)
+            cancelled.stopped = try ctx.server_tick()
+            try cancelled.put(ctx, p)
+            try tell(ctx, p, Text.parse(chat_row([chat_field(l, "current_vein", "Stopped"), chat_field(l, "mode", display_mode(s.mode))])))
+            return
+        },
+        "toggle" => s.mode = if s.mode == "off" { s.last.copy() } else { String("off") },
+        "mode" => {
+            if arg == "next" {
+                s.mode = match s.mode { "sneak" => String("always"), "always" => String("off"), _ => String("sneak") }
+            } else if arg == "prev" {
+                s.mode = match s.mode { "sneak" => String("off"), "off" => String("always"), _ => String("sneak") }
+            } else if arg == "sneak" or arg == "off" or arg == "always" { s.mode = arg.copy() }
+            else { try help_text(ctx, p); return }
+            if s.mode != "off" { s.last = s.mode.copy() }
+        },
+        "limit" => {
+            let n = choice(arg, s.limit.min(cap), 2, cap)
+            if n < 2 { try tell(ctx, p, error_text(l.t("limit_hint").replace("%cap%", "{cap}"))); return }
+            s.limit = n
+        },
+        "reserve" => {
+            var n = reserve_choice(arg, s.reserve.max(r.reserve))
+            if cycle and n < r.reserve { n = if arg == "prev" { 5 } else { r.reserve } }
+            if n < r.reserve { try tell(ctx, p, Text.parse(chat_row([chat_field(l, "reserve_options", "0, 1, 3, 5"), chat_field(l, "server_minimum", "{r.reserve}")]))); return }
+            s.reserve = n
+        },
+        "footing" | "feedback" => {
+            if not cycle and arg != "on" and arg != "off" { try help_text(ctx, p); return }
+            if key == "footing" {
+                if r.footing { try tell(ctx, p, error_text(l.t("error_the_server_requires_footing_protection"))); return }
+                s.footing = flag(arg, s.footing)
+            } else {
+                if not r.feedback { try tell(ctx, p, error_text(l.t("error_server_feedback_is_disabled"))); return }
+                s.feedback = flag(arg, s.feedback)
+            }
+        },
+        "reset" => {
+            s = Settings()
+            let old = try Extras.of(ctx, p)
+            try Extras { locale: old.locale.copy(), tracking: old.tracking }.put(ctx, p)
+        },
+        _ => { try help_text(ctx, p); return },
+    }
+    var active = try Chain.of(ctx, p)
+    if active.origin != 0 {
+        active.stopped = try ctx.server_tick()
+        try active.put(ctx, p)
+    }
+    try s.put(ctx, p)
+}
+
+fn set_tools(ctx: RegionCtx, p: Player, owner: bool, key: String, value: String) ! AbiError {
+    if not (try UseVein.check(ctx, p)) { return }
+    if owner and not (try is_admin(ctx, p)) { return }
+    let kind = category(key)
+    if kind < 0 { return }
+    let i = usize.wrap(kind)
+    let ok(mask) = material_mask(value) else {
+        try tell(ctx, p, Text.parse("<red>{Text.plain((try language(ctx, p)).t("bad_material")).markup}".replace("%all%", "<green>all<red>").replace("%off%", "<green>off<red>").replace("%example%", "<green>iron,diamond<red>"))); return
+    }
+    var r = try Rules.of(ctx)
+    var s = try Settings.of(ctx, p)
+    if owner {
+        if r.tools[i] != mask {
+            r.tools[i] = mask
+            r.revision += 1
+            try save_rules(ctx, r)
+        }
+    } else if s.tools[i] != mask {
+        s.tools[i] = mask
+        try s.put(ctx, p)
+        var active = try Chain.of(ctx, p)
+        if active.origin != 0 {
+            active.stopped = try ctx.server_tick()
+            try active.put(ctx, p)
+        }
+    }
+}
+
+fn tool_options(prefix: String, allowed: i32) -> List<String> {
+    let names = materials()
+    let tokens = prefix.split(",")
+    var lead = String()
+    var seen = 0
+    var options = List<String>()
+    if tokens.len() <= 1 {
+        options = ["all", "off"]
+    } else {
+        for i in 0..(tokens.len() - 1) {
+            if not names.contains(tokens[i]) { return [] }
+            let ok(mask) = material_mask(tokens[i]) else return []
+            if (mask & seen) != 0 { return [] }
+            seen = seen | mask
+            lead.push_str("{tokens[i]},")
+        }
+    }
+    for i in 0..names.len() {
+        if (seen & bit(i)) == 0 and (allowed & bit(i)) != 0 { options.push("{lead}{names[i]}") }
+    }
+    return options
+}
+
+// Component text is literal. Never parse a translated string as markup or a click target.
+fn help_span(shown: String, color: String, suggestion: String = "") -> Tag {
+    var span = LinkedMap<String, Tag>()
+    span.insert("text", Tag.String(shown.copy()))
+    span.insert("color", Tag.String(color.copy()))
+    if not suggestion.is_empty() {
+        var click = LinkedMap<String, Tag>()
+        click.insert("action", Tag.String("suggest_command"))
+        click.insert("command", Tag.String(suggestion.copy()))
+        span.insert("click_event", Tag.Compound(click))
+    }
+    return Tag.Compound(span)
+}
+
+fn command_link(shown: String, suggestion: String) -> Tag {
+    return help_span(shown, "green", suggestion)
+}
+
+fn send_help_parts(ctx: RegionCtx, p: Player, parts: List<Tag>) ! AbiError {
+    var root = LinkedMap<String, Tag>()
+    root.insert("text", Tag.String(""))
+    root.insert("extra", Tag.List(parts.copy()))
+    try ctx.player_send(p, to_bytes(Tag.Compound(root)), false)
+}
+
+fn reopen_hint(ctx: RegionCtx, p: Player, key: String) ! AbiError {
+    let halves = (try language(ctx, p)).t(key).split("%command%")
+    if halves.len() != 2 { return }
+    try send_help_parts(ctx, p, [help_span(halves[0], "gold"), command_link("/vm", "/vm"), help_span(halves[1], "white")])
+}
+
+fn help_label(parts: mut List<Tag>, label: String, inline: bool = false) {
+    if not parts.is_empty() {
+        parts.push(help_span(if inline { String(" | ") } else { String("\n") }, "gray"))
+    }
+    parts.push(help_span("{label}: ", "aqua"))
+}
+
+fn help_entry(parts: mut List<Tag>, label: String, shown: String, suggestion: String, inline: bool = false) {
+    help_label(mut parts, label, inline)
+    parts.push(command_link(shown, suggestion))
+}
+
+fn admin_keys(parts: mut List<Tag>, label: String, keys: List<String>, takes_value: bool = true) {
+    help_label(mut parts, label)
+    let suffix = if takes_value { " " } else { "" }
+    for i in 0..keys.len() {
+        if i > 0 { parts.push(help_span(", ", "gray")) }
+        parts.push(command_link(keys[i], "/vm admin {keys[i]}{suffix}"))
+    }
+}
+
+fn help_text(ctx: RegionCtx, p: Player) ! AbiError {
+    let l = try language(ctx, p)
+    let cap = try cap_for(ctx, p, try Rules.of(ctx))
+    var parts = List<Tag>()
+    parts.push(help_span(l.t("help_title"), "aqua"))
+    parts.push(help_span(" | ", "gray"))
+    parts.push(command_link("/vm", "/vm "))
+    parts.push(help_span(" {l.t("or")} ", "gray"))
+    parts.push(command_link("/veinminer", "/veinminer "))
+    help_entry(mut parts, l.t("mode"), "/vm mode <sneak|always|off>", "/vm mode ")
+    help_entry(mut parts, l.t("toggle"), "/vm toggle", "/vm toggle", true)
+    help_entry(mut parts, l.t("block_limit"), "/vm limit 2-{cap}", "/vm limit ")
+    help_entry(mut parts, l.t("reserve"), "/vm reserve <0|1|3|5>", "/vm reserve ", true)
+    help_entry(mut parts, l.t("footing"), "/vm footing <on|off>", "/vm footing ")
+    help_entry(mut parts, l.t("feedback"), "/vm feedback <on|off>", "/vm feedback ", true)
+    help_entry(mut parts, l.t("tools"), "/vm tools", "/vm tools")
+    help_entry(mut parts, l.t("example"), "/vm axes iron,diamond", "/vm axes iron,diamond", true)
+    help_entry(mut parts, l.t("stop_mining"), "/vm stop", "/vm stop")
+    help_entry(mut parts, l.t("status"), "/vm status", "/vm status", true)
+    help_entry(mut parts, l.t("reset"), "/vm reset", "/vm reset", true)
+    let features = try Features.of(ctx)
+    help_entry(mut parts, l.t("options"), "/vm options", "/vm options")
+    if features.languages and (try LanguageFiles.of(ctx)).auto { help_entry(mut parts, l.t("language"), "/vm language", "/vm language", true) }
+    if features.statistics { help_entry(mut parts, l.t("statistics"), "/vm stats", "/vm stats", true) }
+    if features.preview { help_entry(mut parts, l.t("preview_title"), "/vm preview", "/vm preview") }
+    help_entry(mut parts, l.t("sounds"), "/vm sounds <on|off>", "/vm sounds ", features.preview)
+    if try is_admin(ctx, p) {
+        help_entry(mut parts, l.t("server_settings"), "/vm admin", "/vm admin ")
+        help_entry(mut parts, l.t("suggest_a_block"), "/vm suggest", "/vm suggest", true)
+    }
+    try send_help_parts(ctx, p, parts)
+}
+
+fn owner_help(ctx: RegionCtx, p: Player) ! AbiError {
+    let l = try language(ctx, p)
+    if not (try is_admin(ctx, p)) { return }
+    var parts = List<Tag>()
+    help_entry(mut parts, l.t("server_settings"), "/vm admin <key> <value>", "/vm admin ")
+    admin_keys(mut parts, l.t("controls"), ["status", "tools", "reset", "help"], false)
+    admin_keys(mut parts, l.t("tools"), categories())
+    help_label(mut parts, l.t("materials"))
+    parts.push(command_link("all", "/vm admin axes all"))
+    parts.push(help_span(", ", "gray"))
+    parts.push(command_link("off", "/vm admin axes off"))
+    parts.push(help_span(" {l.t("materials_or")} ", "gray"))
+    parts.push(command_link("iron,diamond", "/vm admin axes iron,diamond"))
+    admin_keys(mut parts, l.t("mining"), ["enabled", "instant", "instant_xp", "hold_sneak"])
+    admin_keys(mut parts, l.t("rules"), ["hunger", "enchant", "ancient_debris", "sound", "feedback", "footing"])
+    help_label(mut parts, l.t("toggle_values"))
+    parts.push(command_link("on", "/vm admin instant_xp on"))
+    parts.push(help_span(" {l.t("or")} ", "gray"))
+    parts.push(command_link("off", "/vm admin instant_xp off"))
+    help_entry(mut parts, l.t("example"), "/vm admin instant_xp on", "/vm admin instant_xp on", true)
+    admin_keys(mut parts, l.t("caps"), ["max_blocks", "extended_max"])
+    help_label(mut parts, l.t("range"), true)
+    parts.push(help_span("2–64", "green"))
+    admin_keys(mut parts, l.t("values"), ["interval", "radius", "reserve", "hunger_cost"])
+    help_entry(mut parts, l.t("worlds"), "worlds <list>", "/vm admin worlds ")
+    help_label(mut parts, l.t("block_families"), true)
+    parts.push(command_link("family", "/vm admin family "))
+    parts.push(help_span(", ", "gray"))
+    parts.push(command_link("add", "/vm admin add "))
+    parts.push(help_span(", ", "gray"))
+    parts.push(command_link("remove <ids>", "/vm admin remove "))
+    help_entry(mut parts, l.t("features"), "/vm admin features", "/vm admin features")
+    if (try Features.of(ctx)).presets { help_entry(mut parts, l.t("presets"), "/vm admin preset", "/vm admin preset", true) }
+    try send_help_parts(ctx, p, parts)
+}
+
+fn suggestion_text(ctx: RegionCtx, p: Player, id: String) ! AbiError {
+    let l = try language(ctx, p)
+    if not (try is_admin(ctx, p)) { return }
+    var parts = List<Tag>()
+    help_label(mut parts, l.t("candidate_family"))
+    parts.push(help_span(id, "green"))
+    let command = "/vm admin add {id}"
+    help_entry(mut parts, l.t("add_after_review"), command, command, true)
+    try send_help_parts(ctx, p, parts)
+}
+
+fn owner_status(ctx: RegionCtx, p: Player) ! AbiError {
+    let l = try language(ctx, p)
+    let r = try Rules.of(ctx)
+    let speed = if r.instant { "Instant" } else { "Normal" }
+    let reserve = if r.reserve == 0 { String("OFF") } else { "{r.reserve}" }
+    let names = if r.worlds.contains("*") { String("All") } else { r.worlds.join(", ") }
+    let excluded = if r.excluded_worlds.is_empty() { String("None") } else { r.excluded_worlds.join(", ") }
+    let lines = [
+        chat_row([chat_field(l, "vein_mining", yes_no(r.enabled)), chat_field(l, "break_speed", speed), chat_field(l, "hold_sneak", yes_no(r.hold_sneak))]),
+        chat_row([chat_field(l, "player_block_cap", "{r.cap}"), chat_field(l, "extended_cap", "{r.extended}"), chat_field(l, "search_radius", "{r.radius}")]),
+        chat_row([chat_field(l, "normal_delay", "{r.interval}"), chat_field(l, "minimum_reserve", reserve), chat_field(l, "reserve_sound", yes_no(r.sound))]),
+        chat_row([chat_field(l, "hunger_cost", yes_no(r.hunger)), chat_field(l, "blocks_per_point", "{r.hunger_cost}"), chat_field(l, "instant_xp", yes_no(r.instant_xp))]),
+        chat_row([chat_field(l, "require_enchantment", yes_no(r.enchant)), chat_field(l, "require_footing", yes_no(r.footing))]),
+        chat_row([chat_field(l, "mining_feedback", yes_no(r.feedback)), chat_field(l, "ancient_debris", yes_no(r.ancient_debris))]),
+    ]
+    try tell(ctx, p, Text.parse(lines.join("\n")))
+    try tell(ctx, p, policy_summary(l, r.tools, r.tools))
+    let worlds = chat_row([chat_field(l, "worlds", names), chat_field(l, "excluded_worlds", excluded)])
+    let families = chat_row([chat_field(l, "enabled_families", "{r.families.len() - r.disabled.len()}"), chat_field(l, "revision", "{r.revision}")])
+    try tell(ctx, p, Text.parse("{worlds}\n{families}"))
+}
+
+fn without(values: List<String>, unwanted: String) -> List<String> {
+    var keep = List<String>()
+    for entry in values { if entry != unwanted { keep.push(entry.copy()) } }
+    return keep
+}
+
+fn change_owner(ctx: RegionCtx, p: Player, key: String, arg: String) ! AbiError {
+    let l = try language(ctx, p)
+    if not (try is_admin(ctx, p)) { try tell(ctx, p, error_text(l.t("error_requires_veinminer_admin"))); return }
+    var r = try Rules.of(ctx)
+    let rev = r.revision
+    let cycle = arg == "next" or arg == "prev"
+    if owner_flags().contains(key) and
+        not cycle and arg != "on" and arg != "off" { try owner_help(ctx, p); return }
+    match key {
+        "enabled" => r.enabled = flag(arg, r.enabled),
+        "hold_sneak" => r.hold_sneak = flag(arg, r.hold_sneak),
+        "instant" => r.instant = flag(arg, r.instant),
+        "instant_xp" => r.instant_xp = flag(arg, r.instant_xp),
+        "hunger" => r.hunger = flag(arg, r.hunger),
+        "ancient_debris" => r.ancient_debris = flag(arg, r.ancient_debris),
+        "sound" => r.sound = flag(arg, r.sound),
+        "feedback" => r.feedback = flag(arg, r.feedback),
+        "footing" => r.footing = flag(arg, r.footing),
+        "enchant" => {
+            r.enchant = flag(arg, r.enchant)
+            if r.enchant {
+                if let err(_) = ctx.id_resolve(REGISTRY_ENCHANTMENT, "veinminer:vein_miner") {
+                    try tell(ctx, p, error_text(l.t("error_enchantment_data_unavailable_load_the_bundled_data"))); return
+                }
+            }
+        },
+        "max_blocks" => r.cap = choice(arg, r.cap, 2, 64),
+        "extended_max" => r.extended = choice(arg, r.extended, 2, 64),
+        "interval" => r.interval = choice(arg, r.interval, 1, 20),
+        "radius" => r.radius = choice(arg, r.radius, 1, 6),
+        "reserve" => r.reserve = reserve_choice(arg, r.reserve),
+        "hunger_cost" => r.hunger_cost = choice(arg, r.hunger_cost, 1, 16),
+        "worlds" => {
+            if cycle {
+                let loc = try ctx.player_location(p)
+                let name = try ctx.world_name(World { raw: loc.world })
+                if allows_world(r, name) { r.excluded_worlds.push(name.copy()) }
+                else {
+                    r.excluded_worlds = without(r.excluded_worlds, name)
+                    if not r.worlds.contains("*") and not r.worlds.contains(name) { r.worlds.push(name.copy()) }
+                }
+            } else { r.worlds = arg.split(","); r.excluded_worlds.clear() }
+            if r.excluded_worlds.len() > 64 or r.worlds.is_empty() or r.worlds.len() > 64 or (r.worlds.contains("*") and r.worlds.len() > 1) {
+                try tell(ctx, p, Text.parse("<red>{Text.plain(l.t("bad_world")).markup}".replace("%all%", "<green>*<red>"))); return
+            }
+            var known = List<String>()
+            for world in r.worlds {
+                if world.is_empty() or known.contains(world) or world.trim() != world { try tell(ctx, p, error_text(l.t("error_empty_or_repeated_dimension"))); return }
+                known.push(world.copy())
+            }
+        },
+        "family" | "remove" => {
+            if not r.families.contains(arg) { try tell(ctx, p, error_text(l.t("error_use_the_exact_comma_separated_family_from"))); return }
+            if key == "remove" { r.families = without(r.families, arg); r.disabled = without(r.disabled, arg) }
+            else if r.disabled.contains(arg) { r.disabled = without(r.disabled, arg) }
+            else { r.disabled.push(arg.copy()) }
+        },
+        "add" => {
+            var seen = List<String>()
+            for group in r.families { for id in group.split(",") { seen.push(id.copy()) } }
+            let ids = arg.split(",")
+            if r.families.len() >= 64 or ids.is_empty() or ids.len() > 16 { try owner_help(ctx, p); return }
+            for id in ids {
+                if seen.contains(id) or not id.contains(":") or id.contains("[") or id.trim() != id or
+                    [String("minecraft:air"), "minecraft:water", "minecraft:lava", "minecraft:cave_air", "minecraft:void_air", "minecraft:bedrock", "minecraft:ancient_debris"].contains(id) {
+                    try tell(ctx, p, error_text(l.t("error_invalid_reserved_or_repeated_block_id").replace("%id%", id))); return
+                }
+                if let err(_) = ctx.block_state_resolve(id.copy()) { try tell(ctx, p, error_text(l.t("error_unknown_block_id").replace("%id%", id))); return }
+                seen.push(id.copy())
+            }
+            r.families.push(arg.copy())
+        },
+        "reset" => {
+            let ok(base) = parse_rules(r.base) else { try tell(ctx, p, error_text(l.t("error_no_validated_file_to_restore"))); return }
+            var restored = base
+            restored.owner_uuid = r.owner_uuid.copy()
+            r = restored
+        },
+        _ => { try owner_help(ctx, p); return },
+    }
+    if r.cap < 2 or r.extended < 2 or r.interval < 1 or r.radius < 1 or r.reserve < 0 or r.hunger_cost < 1 {
+        let limits = chat_row([chat_field(l, "block_caps", "2–64"), chat_field(l, "radius", "1–6"), chat_field(l, "interval", "1–20")])
+        let costs = chat_row([chat_field(l, "hunger_cost", "1–16"), chat_field(l, "reserve", "0, 1, 3, 5")])
+        try tell(ctx, p, Text.parse("<red>{Text.plain(l.t("no_changes")).markup}\n{limits}\n{costs}")); return
+    }
+    r.revision = rev + 1
+    try save_rules(ctx, r)
+}
+
+fn owner_flags() -> List<String> {
+    return ["enabled", "instant", "instant_xp", "hold_sneak", "hunger", "enchant", "ancient_debris", "sound", "feedback", "footing"]
+}
+
+fn numbers(low: i32, high: i32) -> List<String> {
+    var result = List<String>()
+    for n in low..(high + 1) { result.push("{n}") }
+    return result
+}
+
+fn words(input: String) -> List<String> {
+    var result = List<String>()
+    for word in input.split(" ") {
+        if word.is_empty() { continue }
+        result.push(word.copy())
+        if result.len() > 3 { break }
+    }
+    return result
+}
+
+// Calcite supplies only the current argument to a completion callback.
+// Keep the whole tail together so deeper suggestions can use earlier words.
+fn choices(ctx: RegionCtx, p: Player, partial: String) -> List<String> ! AbiError {
+    let r = try Rules.of(ctx)
+    let args = words(partial.to_lower_root())
+    let n = args.len()
+    var depth = n
+    var prefix = String()
+    if n > 0 and not partial.ends_with(" ") {
+        depth -= 1
+        prefix = args[depth].copy()
+    }
+    var options = List<String>()
+    if depth == 0 {
+        options = ["mode", "toggle", "limit", "reserve", "footing", "feedback", "stop", "status", "reset", "help"]
+        options.push("tools")
+        let f = try Features.of(ctx)
+        for name in ["options", "sounds", "volume"] { options.push(String(name)) }
+        if f.statistics { options.push("stats"); options.push("tracking") }
+        if f.preview { options.push("preview") }
+        if f.languages and (try LanguageFiles.of(ctx)).auto { options.push("language") }
+        for name in categories() { options.push(name.copy()) }
+        if try is_admin(ctx, p) { options.push("admin"); options.push("suggest") }
+    } else if args[0] == "admin" {
+        if not (try is_admin(ctx, p)) { return [] }
+        if depth == 1 {
+            options = owner_flags()
+            for name in feature_keys() { options.push(name.copy()) }
+            options.push("features")
+            if (try Features.of(ctx)).presets { options.push("preset") }
+            options.push("tools")
+            for name in categories() { options.push(name.copy()) }
+            for name in ["max_blocks", "extended_max", "interval", "radius", "reserve", "hunger_cost", "worlds", "family", "add", "remove", "reset", "status", "help"] {
+                options.push(String(name))
+            }
+        } else if depth == 2 {
+            let key = args[1].copy()
+            if category(key) >= 0 { options = tool_options(prefix, 127) }
+            else if key == "preset" and (try Features.of(ctx)).presets { options = preset_keys() }
+            else if key == "features" { options = ["reset"] }
+            else if feature_keys().contains(key) { options = feature_values(key) }
+            else if owner_flags().contains(key) { options = ["on", "off"] }
+            else {
+                options = match key {
+                    "max_blocks" | "extended_max" => numbers(2, 64),
+                    "interval" => numbers(1, 20),
+                    "radius" => numbers(1, 6),
+                    "hunger_cost" => numbers(1, 16),
+                    "reserve" => [String("0"), "1", "3", "5"],
+                    "family" | "remove" => r.families.copy(),
+                    "worlds" => [String("*"), try ctx.world_name(World { raw: (try ctx.player_location(p)).world })],
+                    _ => List<String>(),
+                }
+            }
+        }
+    } else if depth == 1 {
+        let kind = category(args[0])
+        if kind >= 0 { options = tool_options(prefix, r.tools[usize.wrap(kind)]) }
+        match args[0] {
+            "stats" | "statistics" => options = ["lifetime", "session", "last", "on", "off"],
+            "sounds" | "tracking" | "preview" => options = ["on", "off"],
+            "volume" => options = numbers(0, 100),
+            "language" => { options = ["auto"]; for code in (try LanguageFiles.of(ctx)).codes { options.push(code.copy()) } },
+            "mode" => options = ["sneak", "always", "off"],
+            "limit" => options = numbers(2, try cap_for(ctx, p, r)),
+            "reserve" => { for use_count in [0, 1, 3, 5] { if use_count >= r.reserve { options.push("{use_count}") } } },
+            "feedback" => { if r.feedback { options = ["on", "off"] } },
+            "footing" => { if not r.footing { options = ["on", "off"] } },
+            _ => {},
+        }
+    }
+    var head = String()
+    for i in 0..depth { head.push_str("{args[i]} ") }
+    var result = List<String>()
+    for option in options {
+        if option.starts_with(prefix) { result.push("{head}{option}") }
+    }
+    return result
+}
+
+pub struct Vm {}
+
+impl Part for Vm {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let tail = arg_spec("tail", "greedy_string", LinkedMap<String, Tag>(), true)
+        for name in ["vm", "veinminer"] {
+            _ = try ctx.command_register(command_spec([String(name)], [tail.copy()], 0, "veinminer.use", "region"))
+        }
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if not is_command(kind) { return none }
+        let ok(cmd) = CommandInput.read(data) else return none
+        let p = cmd.sender.player() else return none
+        let ctx = RegionCtx { token: token }
+        if let err(text) = vm(ctx, cmd, p) {
+            if let err(e) = reply(ctx, text, true) { return some(e.code) }
+        }
+        return some(0)
+    }
+}
+
+fn vm(ctx: RegionCtx, cmd: CommandInput, p: Player) ! Text {
+    if not (try UseVein.check(ctx, p)) { fail error_text((try language(ctx, p)).t("error_requires_veinminer_use")) }
+    if let (_, partial) = cmd.suggest {
+        try suggest(ctx, try choices(ctx, p, partial))
+        return
+    }
+    let args = words((try arg_text(cmd, "tail")) ?? String())
+    if args.len() > 3 { try help_text(ctx, p); return }
+    let action = if args.len() > 0 { some(args[0].to_lower_root()) } else { none }
+    let value = if args.len() > 1 { some(args[1].copy()) } else { none }
+    let setting = if args.len() > 2 { some(args[2].copy()) } else { none }
+    let key = action else {
+        if let err(_) = request_menu(ctx, p) { try status(ctx, p); try help_text(ctx, p) }
+        return
+    }
+    let arg = value.copy() ?? String()
+    if [String("language"), "stats", "statistics", "preview", "options", "sounds", "volume", "tracking"].contains(key) {
+        if setting != none { try help_text(ctx, p); return }
+        try personal_command(ctx, p, key, arg)
+        return
+    }
+    if key == "admin" {
+        if not (try is_admin(ctx, p)) { fail error_text((try language(ctx, p)).t("error_requires_veinminer_admin")) }
+        if value == none {
+            if let err(_) = request_menu(ctx, p, 1) { try owner_help(ctx, p) }
+            return
+        }
+        if arg == "features" and setting == none { try open_menu(ctx, p, 60); return }
+        if arg == "features" and setting == some(String("reset")) { try open_menu(ctx, p, 65); return }
+        if arg == "preset" {
+            if setting == none { try open_menu(ctx, p, 61); return }
+            let profiles = preset_keys()
+            for i in 0..profiles.len() {
+                if some(profiles[i].copy()) == setting { try open_menu(ctx, p, 62 + i32.wrap(i)); return }
+            }
+            try owner_help(ctx, p)
+            return
+        }
+        if feature_keys().contains(arg) {
+            let v = setting else { try open_menu(ctx, p, 60); return }
+            try feature_change(ctx, p, arg, v)
+            return
+        }
+        if arg == "tools" and setting == none { try open_menu(ctx, p, 20); return }
+        if category(arg) >= 0 {
+            let selection = setting else { try owner_help(ctx, p); return }
+            try set_tools(ctx, p, true, arg, selection)
+            let rules = try Rules.of(ctx)
+            try tell(ctx, p, policy_summary(try language(ctx, p), rules.tools, rules.tools))
+            return
+        }
+        if setting != none and (arg == "help" or arg == "status") { try owner_help(ctx, p); return }
+        if arg == "help" { try owner_help(ctx, p); return }
+        if arg != "status" {
+            if (arg == "reset") != (setting == none) { try owner_help(ctx, p); return }
+            try change_owner(ctx, p, arg, setting.copy() ?? String())
+        }
+        try owner_status(ctx, p)
+        return
+    }
+    if key == "tools" and value == none { try open_menu(ctx, p, 30); return }
+    if category(key) >= 0 and setting == none {
+        if value != none { try set_tools(ctx, p, false, key, arg) }
+        try tell(ctx, p, policy_summary(try language(ctx, p), (try Rules.of(ctx)).tools, (try Settings.of(ctx, p)).tools))
+        return
+    }
+    if setting != none or (value != none and not [String("mode"), "limit", "reserve", "footing", "feedback"].contains(key)) { try help_text(ctx, p); return }
+    if key == "help" { try help_text(ctx, p); return }
+    if key == "suggest" {
+        if not (try is_admin(ctx, p)) { fail error_text((try language(ctx, p)).t("error_requires_veinminer_admin")) }
+        let id = held_id(try held(ctx, p)) else fail error_text((try language(ctx, p)).t("error_hold_the_block_you_want_to_suggest"))
+        if let err(_) = ctx.block_state_resolve(id.copy()) { fail error_text((try language(ctx, p)).t("error_hold_the_block_you_want_to_suggest")) }
+        try suggestion_text(ctx, p, id)
+        return
+    }
+    if key != "status" { try change_player(ctx, p, key, arg) }
+    if key != "stop" { try status(ctx, p) }
+}
+
+// Store the server's view number per player. Inventory handles only live
+// for the duration of the callback that created them.
+@session(per: Owner.Player)
+pub struct Menu {
+    pub feature_revision: i64 = 0
+    pub view_id: i64 = 0
+    pub page: i32 = 0
+    pub revision: i64 = 0
+    pub world: u64 = 0
+    pub prefs: List<u8> = []
+}
+
+fn close_menu(ctx: RegionCtx, p: Player) ! AbiError {
+    let old = try Menu.of(ctx, p)
+    try Menu.clear(ctx, p)
+    if old.view_id > 0 {
+        if let err(_) = ctx.inventory_close_virtual(p, old.view_id) { return }
+    }
+}
+
+@on("player_quit")
+pub fn quit(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    try Menu.clear(ctx, p)
+    try RecentStats.clear(ctx, p)
+    try BeforeWear.clear(ctx, p)
+}
+
+@on("hot_restart_adopt")
+pub fn adopted(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    try Menu.clear(ctx, p)
+    try clear_chain(ctx, p, try Chain.of(ctx, p))
+}
+
+fn menu_line(line: String, color: String, bold: bool = false, extra: List<Tag> = []) -> Tag {
+    var text_component = LinkedMap<String, Tag>()
+    text_component.insert("text", Tag.String(line.copy()))
+    text_component.insert("color", Tag.String(color.copy()))
+    text_component.insert("italic", Tag.Byte(0))
+    if bold { text_component.insert("bold", Tag.Byte(1)) }
+    if not extra.is_empty() { text_component.insert("extra", Tag.List(extra.copy())) }
+    return Tag.Compound(text_component)
+}
+
+fn lore_line(line: String) -> Tag {
+    // Match the longest hint first. Punctuation and explanations keep the lore color.
+    let normal = String("#C5CFD7")
+    if line.contains("/vm ") {
+        for command in [String("/vm admin add"), "/vm preview", "/vm admin", "/vm toggle", "/vm stop", "/vm help", "/vm limit"] {
+            let parts = line.split(command)
+            if parts.len() == 2 {
+                return menu_line(parts[0], normal, false, [menu_line(command, "green"), menu_line(parts[1], normal)])
+            }
+        }
+    }
+    return menu_line(line, normal)
+}
+
+fn menu_item(id: String, parts: own LinkedMap<String, Tag>) -> List<u8> {
+    var item = LinkedMap<String, Tag>()
+    item.insert("id", Tag.String(id.copy()))
+    item.insert("count", Tag.Int(1))
+    item.insert("components", Tag.Compound(parts))
+    return to_bytes(Tag.Compound(item))
+}
+
+fn pane(id: String) -> List<u8> {
+    var parts = LinkedMap<String, Tag>()
+    var hide = LinkedMap<String, Tag>()
+    hide.insert("hide_tooltip", Tag.Byte(1))
+    parts.insert("minecraft:tooltip_display", Tag.Compound(hide))
+    return menu_item("minecraft:{id}_stained_glass_pane", parts)
+}
+
+fn menu_frame(ctx: RegionCtx, view: Inventory) ! AbiError {
+    let black = pane("black")
+    let teal = pane("cyan")
+    let gold = pane("orange")
+    try ctx.inventory_set(view, 0, teal.copy())
+    for i in 1..45 {
+        let col = i % 9
+        if i >= 9 and i < 36 and col != 0 and col != 8 { continue }
+        let slot = u32.wrap(i)
+        match i {
+            8 | 36 | 44 | 3 | 5 | 39 | 41 => try ctx.inventory_set(view, slot, teal.copy()),
+            18 | 26 => try ctx.inventory_set(view, slot, gold.copy()),
+            _ => try ctx.inventory_set(view, slot, black.copy()),
+        }
+    }
+}
+
+// Preserve the icon, title and lore. Suppress the vanilla details attached
+// to menu items, including rocket flight time and equipment attributes.
+fn button_display(icon: String, family_icon: bool) -> Tag? {
+    var hidden = List<Tag>()
+    if tool_kind(icon) >= 0 { hidden.push(Tag.String("minecraft:attribute_modifiers")) }
+    else { match icon {
+        "minecraft:firework_rocket" => hidden.push(Tag.String("minecraft:fireworks")),
+        "minecraft:shield" => hidden.push(Tag.String("minecraft:banner_patterns")),
+        "minecraft:enchanted_book" => hidden.push(Tag.String("minecraft:stored_enchantments")),
+        "minecraft:leather_boots" => {
+            hidden.push(Tag.String("minecraft:attribute_modifiers"))
+            hidden.push(Tag.String("minecraft:dyed_color"))
+            hidden.push(Tag.String("minecraft:trim"))
+        },
+        _ => {
+            // Owner-defined groups can use block items with their own contents.
+            if not family_icon or icon.ends_with("_ore") or icon == "minecraft:gray_dye" { return none }
+            for id in ["banner_patterns", "bees", "block_entity_data", "block_state", "container",
+                "container_loot", "pot_decorations", "attribute_modifiers", "enchantments", "dyed_color"] {
+                hidden.push(Tag.String("minecraft:{id}"))
+            }
+        },
+    }
+    }
+    var display = LinkedMap<String, Tag>()
+    display.insert("hidden_components", Tag.List(hidden))
+    return some(Tag.Compound(display))
+}
+
+// Approximate Minecraft font columns without splitting a UTF-8 sequence.
+fn glyph_width(ch: rune) -> i32 {
+    let n = u32(ch)
+    return if n >= 0x2e80 { 2 } else if n >= 0x300 and n <= 0x36f { 0 } else { 1 }
+}
+
+fn text_width(value: String) -> i32 {
+    var result: i32 = 0
+    for ch in value.runes() { result += glyph_width(ch) }
+    return result
+}
+
+// Java 26.4.1 default font advances. Estimate other scripts conservatively.
+fn lore_pixels(ch: rune) -> i32 {
+    return match ch {
+        '!' | '\'' | ',' | '.' | ':' | ';' | 'i' | '|' => 2,
+        '•' | '`' | 'l' => 3,
+        ' ' | '"' | '(' | ')' | '*' | 'I' | '[' | ']' | 't' | '{' | '}' => 4,
+        '<' | '>' | 'f' | 'k' => 5,
+        '@' | '~' => 7,
+        _ => if u32(ch) >= 0x2e80 { 9 } else { 6 * glyph_width(ch) },
+    }
+}
+
+fn lore_width(text: String) -> i32 {
+    var pixels = 0
+    for ch in text.runes() { pixels += lore_pixels(ch) }
+    return pixels
+}
+
+fn describe(lore: mut List<Tag>, line: String, multiple: bool) {
+    let prefix = if multiple { String("• ") } else { String() }
+    let indent = if multiple { "  " } else { "" }
+    let limit = if multiple { 272 } else { 280 }
+    var remaining = lore_width(line)
+    if remaining <= limit { lore.push(lore_line("{prefix}{line}")); return }
+
+    // Keep a command and its arguments on the same row for highlighting.
+    var tokens = List<String>()
+    for word in line.split(" ") {
+        if word.is_empty() { continue }
+        if not tokens.is_empty() {
+            let i = tokens.len() - 1
+            if tokens[i].ends_with("/vm") or (tokens[i].ends_with("/vm admin") and word.starts_with("add")) {
+                tokens[i] = "{tokens[i]} {word}"
+                continue
+            }
+        }
+        tokens.push(word.copy())
+    }
+    var row = prefix.copy()
+    var used = 0
+    for i in 0..tokens.len() {
+        let word = tokens[i].copy()
+        var width = lore_width(word)
+        let rows = (remaining + limit - 1) / limit
+        let target = remaining / rows.max(1)
+        let next = used + 4 + width
+        // Break near the midpoint of a two-line thought, leaving room
+        // for at least two words on its last row where possible.
+        let balance = rows > 1 and i + 1 < tokens.len() and used + next >= target * 2
+        if used > 0 and (next > limit or balance) {
+            lore.push(lore_line(row))
+            row = String(indent)
+            remaining -= used + 4
+            used = 0
+        }
+        if used > 0 { row.push_str(" "); used += 4 }
+        if width <= limit {
+            row.push_str(word)
+            used += width
+            continue
+        }
+        // Balance long unspaced runs at rune boundaries as well.
+        var goal = width / ((width + limit - 1) / limit)
+        for ch in word.runes() {
+            let size = lore_pixels(ch)
+            if used > 0 and size > 0 and (used + size > limit or (width > limit and used >= goal)) {
+                lore.push(lore_line(row))
+                row = String(indent)
+                remaining -= used
+                width -= used
+                used = 0
+                goal = width / ((width + limit - 1) / limit).max(1)
+            }
+            row.push(ch)
+            used += size
+        }
+    }
+    if used > 0 { lore.push(lore_line(row)) }
+}
+
+fn button(ctx: RegionCtx, view: Inventory, slot: i32, icon: String, name: String, value: String,
+    lines: List<String>, hint: String, color: String = "#64E3DE", family_icon: bool = false, subtitle: bool = false) ! AbiError {
+    var parts = LinkedMap<String, Tag>()
+    let inline_value = not value.is_empty() and not subtitle and text_width(value) <= 24
+    let title = if inline_value { "{name} - {value}" } else { name.copy() }
+    if let display = button_display(icon, family_icon) { parts.insert("minecraft:tooltip_display", display) }
+    parts.insert("minecraft:custom_name", menu_line(title, color, true))
+    var lore = List<Tag>()
+    if not inline_value and not value.is_empty() { lore.push(menu_line(value, "#FFCF72")) }
+    if not lines.is_empty() { lore.push(menu_line("", "gray")) }
+    // Each entry is one thought. A wrapped continuation is never a new bullet.
+    for line in lines { describe(mut lore, line, lines.len() > 1) }
+    if not hint.is_empty() {
+        lore.push(menu_line("", "gray"))
+        lore.push(menu_line(hint, "#8CDBBD"))
+    }
+    parts.insert("minecraft:lore", Tag.List(lore))
+    try ctx.inventory_set(view, u32.wrap(slot), menu_item(icon, parts))
+}
+
+fn yes_no(value: bool) -> String {
+    return if value { String("ON") } else { String("OFF") }
+}
+
+fn quantity(l: Language, n: i32, unit: String) -> String {
+    let suffix = if n == 1 { "one" } else { "many" }
+    return l.t("{unit}_{suffix}").replace("%count%", "{n}")
+}
+
+fn reserve_label(l: Language, value: i32) -> String {
+    if value <= 0 { return l.t("off") }
+    return quantity(l, value, "uses")
+}
+
+fn form_reserve(l: Language, value: i32) -> String {
+    return if value == 0 { "- {l.t("off")}" } else { reserve_label(l, value) }
+}
+
+fn switch_label(l: Language, active: bool) -> String {
+    return if active { l.t("on") } else { l.t("off") }
+}
+
+fn player_view(l: Language, ctx: RegionCtx, p: Player, view: Inventory, rules: Rules) ! AbiError {
+    let s = try Settings.of(ctx, p)
+    let cap = try cap_for(ctx, p, rules)
+    let cycle = l.t("cycle")
+    let entry = if rules.enchant { l.t("requires_tool") } else { l.t("lore_use_the_right_tool_for_the_block") }
+    let state = if rules.enabled { l.t("connected_blocks") } else { l.t("disabled_by_the_server") }
+    try button(ctx, view, 4, "minecraft:diamond_ore", l.t("menu_heading"), state,
+        [entry.copy(), l.t("lore_matching_blocks_must_share_a_face")], l.t("press_esc_to_close"), "#FFCF72", false, true)
+    let sneak = if rules.hold_sneak { l.t("lore_sneak_hold_sneak_while_mining") } else { l.t("lore_sneak_sneak_to_start_a_vein") }
+    try button(ctx, view, 11, "minecraft:compass", l.t("mode"), l.t(s.mode),
+        [sneak.copy(), l.t("lore_always_mine_without_sneaking"), l.t("lore_off_mine_one_block_at_a_time")], cycle)
+    try button(ctx, view, 12, "minecraft:amethyst_cluster", l.t("block_limit"), l.t("limit_count").replace("%count%", "{s.limit.min(cap)}").replace("%cap%", "{cap}"),
+        [l.t("lore_includes_the_first_block_you_mine"), l.t("lore_use_vm_limit_for_an_exact_number").replace("%command%", "/vm limit")], cycle, "#64E3DE", false, true)
+    let reserve = s.reserve.max(rules.reserve)
+    var protection = List<String>()
+    if reserve == 0 { protection.push(l.t("your_tool_can_break")) }
+    else { protection.push(l.t("lore_protects_your_tool_even_when_you_mine")) }
+    if rules.reserve > 0 { protection.push(l.t("server_minimum_lore").replace("%reserve%", reserve_label(l, rules.reserve))) }
+    try button(ctx, view, 13, "minecraft:shield", l.t("tool_reserve"), reserve_label(l, reserve), protection, cycle, "#64E3DE", false, reserve > 0)
+    let footing_hint = if rules.footing { l.t("required_by_the_server") } else { l.t("click_to_toggle") }
+    try button(ctx, view, 14, "minecraft:polished_deepslate", l.t("footing"), switch_label(l, s.footing or rules.footing),
+        [l.t("lore_keeps_the_vein_from_removing_the_block")], footing_hint)
+    let feedback_hint = if rules.feedback { l.t("click_to_toggle") } else { l.t("disabled_by_the_server") }
+    try button(ctx, view, 15, "minecraft:bell", l.t("mining_feedback"), switch_label(l, s.feedback and rules.feedback),
+        [l.t("lore_shows_a_count_and_stop_reason_above")], feedback_hint)
+    let opts = try Features.of(ctx)
+    let language_hint = if opts.languages and (try LanguageFiles.of(ctx)).auto { l.t("click_open") } else { l.t("disabled_by_the_server") }
+    try button(ctx, view, 19, "minecraft:paper", l.t("language"), "", [l.t("language_hint")], language_hint)
+    try button(ctx, view, 25, "minecraft:nether_star", l.t("statistics"), "", [l.t("stats_hint")], if opts.statistics { l.t("click_open") } else { l.t("disabled_by_the_server") })
+    try button(ctx, view, 44, "minecraft:comparator", l.t("options"), "", [l.t("options_hint")], l.t("click_open"))
+    try button(ctx, view, 22, "minecraft:smithing_table", l.t("my_tools"), "",
+        [l.t("lore_choose_the_tools_and_materials_you_want"), l.t("lore_server_limits_still_apply")], l.t("open_tool_settings"))
+    try button(ctx, view, 29, "minecraft:water_bucket", l.t("restore_defaults"), "",
+        [l.t("lore_restores_your_personal_settings"), l.t("lore_server_rules_stay_unchanged")], l.t("click_to_reset"), "#FFCF72")
+    try button(ctx, view, 31, "minecraft:redstone", l.t("stop_mining"), l.t("current_vein_only"),
+        [l.t("lore_stops_requesting_extra_blocks"), l.t("your_mode_stays_the_same"), l.t("lore_a_queued_break_can_still_finish")], l.t("click_to_stop_this_vein"), "#FF8875", false, true)
+    if try is_admin(ctx, p) {
+        try button(ctx, view, 33, "minecraft:comparator", l.t("server_settings"), l.t("administrators_only"),
+            [l.t("lore_manage_mining_rules_for_everyone")], l.t("open_server_controls"), "#FFCF72", false, true)
+    } else {
+        try button(ctx, view, 33, "minecraft:book", l.t("quick_commands"), "",
+            [l.t("lore_vm_toggle_switch_your_mode").replace("%command%", "/vm toggle"), l.t("lore_vm_stop_cancel_this_vein").replace("%command%", "/vm stop"), l.t("lore_vm_help_show_commands").replace("%command%", "/vm help")], l.t("press_esc_to_close"))
+    }
+}
+
+fn owner_view(l: Language, ctx: RegionCtx, view: Inventory, rules: Rules, world: String, page: i32) ! AbiError {
+    let toggle = l.t("click_to_toggle")
+    let adjust = l.t("adjust")
+    try button(ctx, view, 4, "minecraft:comparator", l.t("server_settings"), l.t("page_number").replace("%page%", "{page}").replace("%pages%", "2"),
+        [l.t("lore_changes_apply_to_everyone"), l.t("lore_use_vm_admin_for_commands").replace("%command%", "/vm admin")], l.t("press_esc_to_close"), "#FFCF72", false, true)
+    if page == 1 {
+        let speed = if rules.instant { l.t("instant") } else { l.t("normal") }
+        let dimension = world.replace("minecraft:", "")
+        try button(ctx, view, 10, "minecraft:lever", l.t("vein_mining"), switch_label(l, rules.enabled),
+            [l.t("lore_allow_players_to_mine_connected_blocks")], toggle)
+        try button(ctx, view, 12, "minecraft:firework_rocket", l.t("break_speed"), speed,
+            [l.t("lore_instant_uses_the_fastest_safe_pace"), l.t("lore_normal_uses_the_tick_delay")], toggle)
+        try button(ctx, view, 14, "minecraft:clock", l.t("normal_delay"), quantity(l, rules.interval, "ticks"),
+            [l.t("lore_ticks_between_extra_breaks"), l.t("lore_only_used_at_normal_speed")], adjust, "#64E3DE", false, true)
+        try button(ctx, view, 16, "minecraft:spyglass", l.t("search_radius"), quantity(l, rules.radius, "blocks"),
+            [l.t("lore_measured_from_the_first_block"), l.t("lore_player_reach_still_applies")], adjust, "#64E3DE", false, true)
+        try button(ctx, view, 19, "minecraft:iron_ingot", l.t("player_block_cap"), quantity(l, rules.cap, "blocks"),
+            [l.t("lore_sets_the_highest_block_limit_a_regular"), l.t("includes_the_first_block")], adjust, "#64E3DE", false, true)
+        try button(ctx, view, 21, "minecraft:gold_ingot", l.t("extended_cap"), quantity(l, rules.extended, "blocks"),
+            [l.t("lore_sets_the_block_limit_cap_for_players")], adjust, "#64E3DE", false, true)
+        try button(ctx, view, 23, "minecraft:smithing_table", l.t("tool_settings"), "",
+            [l.t("lore_choose_which_tools_and_materials_can_start")], l.t("open_tool_settings"), "#FFCF72")
+        try button(ctx, view, 25, "minecraft:diamond_ore", l.t("block_families"), l.t("configured_count").replace("%count%", "{rules.families.len()}"),
+            [l.t("lore_choose_which_groups_can_chain"), l.t("lore_use_vm_admin_for_custom_groups").replace("%command%", "/vm admin")], l.t("open_block_families"), "#FFCF72", false, true)
+        try button(ctx, view, 28, "minecraft:leather_boots", l.t("hold_sneak"), switch_label(l, rules.hold_sneak),
+            [l.t("lore_on_release_sneak_to_stop"), l.t("lore_off_sneak_only_to_start"), l.t("lore_always_mode_is_unaffected")], toggle)
+        try button(ctx, view, 30, "minecraft:polished_deepslate", l.t("require_footing"), switch_label(l, rules.footing),
+            [l.t("lore_always_protect_the_supporting_block"), l.t("off_lets_players_choose")], toggle)
+        try button(ctx, view, 32, "minecraft:ancient_debris", l.t("ancient_debris"), switch_label(l, rules.ancient_debris),
+            [l.t("lore_allow_a_separate_family_for_debris")], toggle)
+        try button(ctx, view, 34, "minecraft:grass_block", l.t("current_world"), switch_label(l, allows_world(rules, world)),
+            [l.t("change_world").replace("%world%", dimension), l.t("lore_use_vm_admin_for_the_world_list").replace("%command%", "/vm admin")], toggle)
+        try button(ctx, view, 44, "minecraft:spectral_arrow", l.t("next_page"), "",
+            [l.t("lore_review_costs_and_protections")], l.t("click_to_continue"))
+    } else {
+        try button(ctx, view, 10, "minecraft:cooked_beef", l.t("hunger_cost"), switch_label(l, rules.hunger),
+            [l.t("lore_charge_hunger_for_extra_blocks_mined_in")], toggle)
+        try button(ctx, view, 12, "minecraft:wheat", l.t("food_efficiency"), quantity(l, rules.hunger_cost, "efficiency"),
+            [l.t("lore_higher_values_cost_less_food"), l.t("lore_only_applies_with_hunger_enabled")], adjust, "#64E3DE", false, true)
+        try button(ctx, view, 14, "minecraft:enchanted_book", l.t("require_enchantment"), switch_label(l, rules.enchant),
+            [l.t("lore_require_the_vein_miner_enchantment_on_the")], toggle)
+        try button(ctx, view, 16, "minecraft:experience_bottle", l.t("instant_xp"), switch_label(l, rules.instant_xp),
+            [l.t("lore_on_collect_vein_xp_immediately"), l.t("lore_mending_repairs_gear_first"), l.t("lore_off_drop_xp_orbs_normally")], toggle)
+        try button(ctx, view, 19, "minecraft:shield", l.t("minimum_reserve"), reserve_label(l, rules.reserve),
+            [l.t("lore_players_may_protect_more_uses"), l.t("lore_off_lets_them_pick_any_reserve")], l.t("cycle"), "#64E3DE", false, rules.reserve > 0)
+        try button(ctx, view, 21, "minecraft:note_block", l.t("reserve_sound"), switch_label(l, rules.sound),
+            [l.t("lore_play_a_sound_when_your_tool_reaches")], toggle)
+        try button(ctx, view, 23, "minecraft:bell", l.t("allow_feedback"), switch_label(l, rules.feedback),
+            [l.t("lore_allow_mining_summaries_above_the_hotbar")], toggle)
+        try button(ctx, view, 28, "minecraft:comparator", l.t("features"), "", [l.t("features_hint")], l.t("click_open"))
+        try button(ctx, view, 30, "minecraft:chest", l.t("presets"), "", [l.t("presets_hint")],
+            if (try Features.of(ctx)).presets { l.t("click_open") } else { l.t("disabled_by_the_server") })
+        try button(ctx, view, 25, "minecraft:lava_bucket", l.t("restore_file_settings"), "",
+            [l.t("lore_replace_server_overrides_with_the_configured_defaults")], l.t("review_reset"), "#FF8875")
+        try button(ctx, view, 42, "minecraft:spectral_arrow", l.t("previous_page"), "",
+            [l.t("lore_return_to_mining_and_tool_settings")], l.t("click_to_go_back"))
+    }
+    try button(ctx, view, 36, "minecraft:arrow", l.t("personal_settings"), "", [l.t("lore_return_to_your_own_controls")], l.t("click_to_go_back"))
+}
+
+fn block_label(l: Language, id: String) -> String {
+    let key = "block_{id.replace(":", "_")}"
+    if let Tag.String(custom) = l.entries.find(key) { return custom.copy() }
+    var parts = List<String>()
+    for part in id.replace("minecraft:", "").split("_") {
+        if not part.is_empty() { parts.push("{part[0..1].to_upper_root()}{part[1..part.len()]}") }
+    }
+    return parts.join(" ")
+}
+
+// Share the same 4 by 3 grid between rendering and hit testing.
+fn family_slot(i: i32) -> i32 {
+    return 10 + 9 * (i / 4) + 2 * (i % 4)
+}
+
+fn groups_view(l: Language, ctx: RegionCtx, view: Inventory, rules: Rules, page: i32) ! AbiError {
+    let pages = ((i32.wrap(rules.families.len()) + 11) / 12).max(1)
+    let number = page - 9
+    try button(ctx, view, 4, "minecraft:diamond_ore", l.t("block_families"), l.t("page_number").replace("%page%", "{number}").replace("%pages%", "{pages}"),
+        [l.t("lore_each_group_mines_together"), l.t("lore_use_vm_admin_for_custom_groups").replace("%command%", "/vm admin")], l.t("press_esc_to_close"), "#FFCF72", false, true)
+    if rules.families.is_empty() {
+        try button(ctx, view, 22, "minecraft:paper", l.t("no_groups_yet"), "", [l.t("lore_add_a_family_with_vm_admin_add").replace("%command%", "/vm admin add")], "")
+    }
+    for i in 0..12 {
+        let index = usize.wrap((page - 10) * 12 + i)
+        if index >= rules.families.len() { break }
+        let group = rules.families[index].copy()
+        let ids = group.split(",")
+        let enabled = not rules.disabled.contains(group)
+        var icon = String("minecraft:stone")
+        if not enabled { icon = "minecraft:gray_dye" }
+        else if let ok(_) = ctx.id_resolve(REGISTRY_ITEM, ids[0]) { icon = ids[0].copy() }
+        var lines = List<String>()
+        for id in ids {
+            if lines.len() == 4 {
+                lines.push(l.t("more").replace("%count%", "{ids.len() - 4}"))
+                break
+            }
+            lines.push(block_label(l, id))
+        }
+        let color = if enabled { "#64E3DE" } else { "#A7B2BC" }
+        try button(ctx, view, family_slot(i), icon, block_label(l, ids[0]), switch_label(l, enabled),
+            lines, l.t("click_to_toggle"), color, true)
+    }
+    if number > 1 { try button(ctx, view, 42, "minecraft:spectral_arrow", l.t("previous_page"), "", [], l.t("click_to_go_back")) }
+    if number < pages { try button(ctx, view, 44, "minecraft:spectral_arrow", l.t("next_page"), "", [], l.t("click_to_continue")) }
+    try button(ctx, view, 36, "minecraft:arrow", l.t("server_settings"), "", [], l.t("click_to_go_back"))
+}
+
+fn confirm_view(l: Language, ctx: RegionCtx, view: Inventory) ! AbiError {
+    try button(ctx, view, 4, "minecraft:book", l.t("confirm_restore"), "",
+        [l.t("lore_only_server_settings_will_change"), l.t("lore_personal_preferences_stay_saved")], l.t("press_esc_to_cancel"), "#FFCF72")
+    try button(ctx, view, 20, "minecraft:lime_dye", l.t("keep_current_settings"), "", [], l.t("return_to_server_controls"))
+    try button(ctx, view, 24, "minecraft:red_dye", l.t("restore_from_file"), "",
+        [l.t("lore_discard_the_server_overrides")], l.t("click_to_confirm"), "#FF8875")
+    try button(ctx, view, 36, "minecraft:arrow", l.t("server_settings"), "", [], l.t("click_to_go_back"))
+}
+
+fn owner_click(ctx: RegionCtx, p: Player, page: i32, slot: i32, arg: String, r: Rules) ! AbiError {
+    if page == 1 or page == 2 {
+        if slot == 36 { try refresh_menu(ctx, p, 0); return }
+        if page == 1 and slot == 44 { try refresh_menu(ctx, p, 2); return }
+        if page == 2 and slot == 42 { try refresh_menu(ctx, p, 1); return }
+        if page == 1 and slot == 23 { try refresh_menu(ctx, p, 20); return }
+        if page == 1 and slot == 25 { try refresh_menu(ctx, p, 10); return }
+        if page == 2 and slot == 28 { try refresh_menu(ctx, p, 60); return }
+        if page == 2 and slot == 30 { try refresh_menu(ctx, p, 61); return }
+        if page == 2 and slot == 25 { try refresh_menu(ctx, p, 100); return }
+        let key = if page == 1 {
+            match slot {
+                10 => String("enabled"),
+                12 => String("instant"),
+                14 => String("interval"),
+                16 => String("radius"),
+                19 => String("max_blocks"),
+                21 => String("extended_max"),
+                28 => String("hold_sneak"),
+                30 => String("footing"),
+                32 => String("ancient_debris"),
+                34 => String("worlds"),
+                _ => return,
+            }
+        } else {
+            match slot {
+                10 => String("hunger"),
+                12 => String("hunger_cost"),
+                14 => String("enchant"),
+                16 => String("instant_xp"),
+                19 => String("reserve"),
+                21 => String("sound"),
+                23 => String("feedback"),
+                _ => return,
+            }
+        }
+        try change_owner(ctx, p, key, arg)
+    } else if page == 100 {
+        if slot != 20 and slot != 24 and slot != 36 { return }
+        if slot == 24 { try change_owner(ctx, p, "reset", "") }
+        try refresh_menu(ctx, p, 2)
+        return
+    } else if page >= 10 and page <= 15 {
+        if slot == 36 { try refresh_menu(ctx, p, 1); return }
+        if slot == 42 and page > 10 { try refresh_menu(ctx, p, page - 1); return }
+        if slot == 44 and usize.wrap((page - 9) * 12) < r.families.len() {
+            try refresh_menu(ctx, p, page + 1)
+            return
+        }
+        for i in 0..12 {
+            if slot != family_slot(i) { continue }
+            let index = usize.wrap((page - 10) * 12 + i)
+            if index >= r.families.len() { return }
+            try change_owner(ctx, p, "family", r.families[index])
+            break
+        }
+    } else { return }
+    if (try Rules.of(ctx)).revision != r.revision { try refresh_menu(ctx, p) }
+}
+
+// Pages 20..25 are restricted to administrators. Pages 30..35 only
+// narrow the current player's preferences.
+fn personal_page(page: i32) -> bool {
+    return page == 0 or (page >= 30 and page <= 35) or (page >= 40 and page <= 42) or (page >= 50 and page <= 53)
+}
+
+fn tool_icon(kind: usize, material: String) -> String {
+    let names = [String("pickaxe"), "axe", "shovel", "hoe", "sword"]
+    return "minecraft:{material}_{names[kind]}"
+}
+
+fn materials_label(l: Language, mask: i32) -> String {
+    var names = List<String>()
+    for name in material_text(mask).split(",") { names.push(l.t(name)) }
+    return names.join(", ")
+}
+
+fn tool_view(l: Language, ctx: RegionCtx, p: Player, view: Inventory, rules: Rules, page: i32) ! AbiError {
+    let personal = personal_page(page)
+    let root = if personal { 30 } else { 20 }
+    let settings = try Settings.of(ctx, p)
+    let keys = categories()
+    let names = materials()
+    let scope = if personal { l.t("your_tools") } else { l.t("server_tools") }
+    if page == root {
+        let explanation = if personal { l.t("lore_the_server_decides_which_materials_are_available") } else { l.t("lore_players_may_narrow_your_selection") }
+        try button(ctx, view, 4, "minecraft:smithing_table", scope, "",
+            [l.t("lore_choose_a_tool_to_edit_its_materials"), explanation.copy()], l.t("press_esc_to_close"), "#FFCF72")
+        for i in 0..keys.len() {
+            let allowed = if personal { rules.tools[i] } else { 127 }
+            let current = if personal { settings.tools[i] & allowed } else { rules.tools[i] }
+            let state = if allowed == 0 { l.t("locked") } else if current == 0 { l.t("off") } else if current == allowed { l.t("all") } else { l.t("custom") }
+            let contents = if current == 0 { l.t("no_materials_enabled") } else if current == 127 { l.t("lore_all_seven_materials_enabled") } else { "{materials_label(l, current)}." }
+            let hint = if allowed == 0 { l.t("disabled_by_the_server") } else { l.t("click_to_choose_materials") }
+            try button(ctx, view, family_slot(i32.wrap(i)), tool_icon(i, "diamond"), l.t(keys[i]), state,
+                [contents], hint)
+        }
+        let back = if personal { l.t("personal_settings") } else { l.t("server_settings") }
+        try button(ctx, view, 36, "minecraft:arrow", back, "", [], l.t("click_to_go_back"))
+        return
+    }
+    let i = usize.wrap(page - root - 1)
+    if i >= keys.len() { return }
+    let allowed = if personal { rules.tools[i] } else { 127 }
+    let selected = if personal { settings.tools[i] & allowed } else { rules.tools[i] }
+    let key = keys[i].copy()
+    let title = l.t(key)
+    try button(ctx, view, 4, "minecraft:smithing_table", title, "",
+        [l.t("lore_choose_any_combination_of_materials"), l.t("lore_changes_apply_immediately")], l.t("press_esc_to_close"), "#FFCF72")
+    for j in 0..names.len() {
+        let locked = (allowed & bit(j)) == 0
+        let state = if locked { l.t("locked") } else { switch_label(l, (selected & bit(j)) != 0) }
+        let hint = if locked { l.t("disabled_by_the_server") } else { l.t("click_to_toggle") }
+        try button(ctx, view, family_slot(i32.wrap(j)), tool_icon(i, names[j]), l.t(names[j]), state,
+            [l.t("material_usage").replace("%material%", l.t(names[j])).replace("%tool%", l.t(key))], hint)
+    }
+    try button(ctx, view, 28, "minecraft:lime_dye", l.t("enable_all"), "",
+        [l.t("allow_tools").replace("%tool%", l.t(key))], l.t("click_to_enable"))
+    try button(ctx, view, 34, "minecraft:red_dye", l.t("disable_all"), "",
+        [l.t("disable_tools").replace("%tool%", l.t(key))], l.t("click_to_disable"), "#FF8875")
+    try button(ctx, view, 36, "minecraft:arrow", scope, "", [], l.t("click_to_go_back"))
+}
+
+fn tool_click(ctx: RegionCtx, p: Player, page: i32, slot: i32, rules: Rules) ! AbiError {
+    let personal = personal_page(page)
+    if not personal and not (try is_admin(ctx, p)) { return }
+    let root = if personal { 30 } else { 20 }
+    if slot == 36 {
+        let back = if page != root { root } else if personal { 0 } else { 1 }
+        try refresh_menu(ctx, p, back)
+        return
+    }
+    let keys = categories()
+    if page == root {
+        for i in 0..keys.len() {
+            if slot != family_slot(i32.wrap(i)) { continue }
+            if personal and rules.tools[i] == 0 { return }
+            try refresh_menu(ctx, p, root + 1 + i32.wrap(i))
+            return
+        }
+        return
+    }
+    let i = usize.wrap(page - root - 1)
+    if i >= keys.len() { return }
+    let allowed = if personal { rules.tools[i] } else { 127 }
+    let current = if personal { (try Settings.of(ctx, p)).tools[i] } else { rules.tools[i] }
+    var mask = current
+    if slot == 28 { mask = 127 }
+    else if slot == 34 { mask = 0 }
+    else {
+        for j in 0..7 {
+            if slot != family_slot(j) { continue }
+            let selected_bit = bit(usize.wrap(j))
+            if (allowed & selected_bit) == 0 { return }
+            mask = current ^ selected_bit
+            break
+        }
+    }
+    if mask == current { return }
+    try set_tools(ctx, p, not personal, keys[i], material_text(mask))
+    try refresh_menu(ctx, p)
+}
+
+fn feature_values(key: String) -> List<String> {
+    return match key {
+        "preview_limit" => numbers(1, 16),
+        "preview_cooldown" => numbers(10, 200),
+        "volume" => numbers(0, 100),
+        "pitch" => numbers(50, 200),
+        "particle" => particles(),
+        "warning_tone" | "finish_tone" => tones(),
+        _ => [String("on"), "off"],
+    }
+}
+
+fn feature_value(f: Features, key: String) -> String {
+    return match key {
+        "statistics" => yes_no(f.statistics),
+        "languages" => yes_no(f.languages),
+        "preview" => yes_no(f.preview),
+        "presets" => yes_no(f.presets),
+        "completion" => yes_no(f.completion),
+        "preview_limit" => "{f.preview_limit}",
+        "preview_cooldown" => "{f.preview_cooldown}",
+        "particle" => f.particle.copy(),
+        "warning_tone" => f.warning_tone.copy(),
+        "finish_tone" => f.finish_tone.copy(),
+        "volume" => "{f.volume}",
+        _ => "{f.pitch}",
+    }
+}
+
+fn feature_labels() -> List<String> {
+    return ["statistics", "preview_title", "languages_enabled", "preset_enabled", "preview_limit", "preview_delay", "particle",
+        "finish_sound", "reserve_tone", "finish_tone", "volume", "pitch"]
+}
+
+fn cycle_value(key: String, current: String, back: bool) -> String {
+    let values = feature_values(key)
+    var step = 1
+    if key == "volume" or key == "pitch" or key == "preview_cooldown" { step = 5 }
+    let n = i32.wrap(values.len())
+    for i in 0..values.len() {
+        if values[i] != current.to_lower_root() { continue }
+        let at = i32.wrap(i)
+        let next = if back { if at == 0 { n - 1 } else { (at - step).max(0) } }
+        else { if at == n - 1 { 0 } else { (at + step).min(n - 1) } }
+        return values[usize.wrap(next)].copy()
+    }
+    return values[0].copy()
+}
+
+fn feature_change(ctx: RegionCtx, p: Player, key: String, value: String) ! AbiError {
+    if not (try is_admin(ctx, p)) { return }
+    let l = try language(ctx, p)
+    var f = try Features.of(ctx)
+    let keys = feature_keys()
+    var index: usize = 0
+    while index < keys.len() and keys[index] != key { index += 1 }
+    if index >= keys.len() { return }
+    if key == "warning_tone" or key == "finish_tone" {
+        if let err(_) = ctx.id_resolve(REGISTRY_SOUND_EVENT, value) { try tell(ctx, p, error_text(l.t("invalid_option"))); return }
+    } else if not feature_values(key).contains(value) { try tell(ctx, p, error_text(l.t("invalid_option"))); return }
+    let n = i32.parse(value) ?? 0
+    match key {
+        "statistics" => f.statistics = value == "on",
+        "preview" => f.preview = value == "on",
+        "languages" => f.languages = value == "on",
+        "presets" => f.presets = value == "on",
+        "completion" => f.completion = value == "on",
+        "preview_limit" => f.preview_limit = n,
+        "preview_cooldown" => f.preview_cooldown = n,
+        "volume" => f.volume = n,
+        "pitch" => f.pitch = n,
+        "particle" => f.particle = value.copy(),
+        "warning_tone" => f.warning_tone = value.copy(),
+        "finish_tone" => f.finish_tone = value.copy(),
+        _ => return,
+    }
+    f.revision += 1
+    try f.put(ctx)
+    try tell(ctx, p, Text.parse(chat_field(l, feature_labels()[index], feature_value(f, key))))
+}
+
+fn apply_preset(ctx: RegionCtx, p: Player, index: usize) ! AbiError {
+    if not (try is_admin(ctx, p)) { return }
+    let f = try Features.of(ctx)
+    if not f.presets or index >= f.profiles.len() { return }
+    let v = f.profiles[index]
+    var r = try Rules.of(ctx)
+    if r.cap < 2 { return }
+    r.cap = v.cap
+    r.extended = v.extended
+    r.instant = v.instant
+    r.interval = v.interval
+    r.hunger = v.hunger
+    r.hunger_cost = v.cost
+    r.reserve = v.reserve
+    r.instant_xp = v.xp
+    r.revision += 1
+    try save_rules(ctx, r)
+    let l = try language(ctx, p)
+    try tell(ctx, p, Text.parse(chat_field(l, "preset_applied", l.t(preset_keys()[index]))))
+}
+
+fn set_option(ctx: RegionCtx, p: Player, key: String, arg: String) ! AbiError {
+    let f = try Features.of(ctx)
+    let l = try language(ctx, p)
+    var x = try Extras.of(ctx, p)
+    var label = key.copy()
+    var shown = String()
+    if key == "language" {
+        let settings = try LanguageFiles.of(ctx)
+        if not settings.auto or not f.languages { try tell(ctx, p, error_text(l.t("disabled_option"))); return }
+        if arg != "auto" and not settings.codes.contains(arg) { try tell(ctx, p, error_text(l.t("invalid_option"))); return }
+        x.locale = if arg == "auto" { String() } else { arg.copy() }
+        shown = arg.copy()
+    } else if key == "volume" {
+        let n = i32.parse(arg) ?? -1
+        if n < 0 or n > 100 { try tell(ctx, p, error_text(l.t("invalid_option"))); return }
+        x.volume = n
+        shown = "{n}%"
+    } else {
+        if arg != "on" and arg != "off" { try tell(ctx, p, error_text(l.t("invalid_option"))); return }
+        if (key == "preview" and not f.preview) or (key == "tracking" and not f.statistics) {
+            try tell(ctx, p, error_text(l.t("disabled_option"))); return
+        }
+        let enabled = arg == "on"
+        match key {
+            "preview" => { x.preview = enabled; label = "auto_preview" },
+            "tracking" => x.tracking = enabled,
+            "sounds" => x.sounds = enabled,
+            _ => return,
+        }
+        shown = yes_no(enabled)
+    }
+    try x.put(ctx, p)
+    let current = try language(ctx, p)
+    if key == "language" { shown = if arg == "auto" { current.t("client_language") } else { current.t("language_name") } }
+    try tell(ctx, p, Text.parse(chat_field(current, label, shown)))
+}
+
+fn options_snapshot(ctx: RegionCtx, p: Player) -> List<u8> ! AbiError {
+    return to_bytes(Tag.List([(try Settings.of(ctx, p)).to_nbt(), (try Extras.of(ctx, p)).to_nbt()]))
+}
+
+fn extra_view(l: Language, ctx: RegionCtx, p: Player, view: Inventory, page: i32) ! AbiError {
+    let f = try Features.of(ctx)
+    let x = try Extras.of(ctx, p)
+    let back = l.t("click_to_go_back")
+    let toggle = l.t("click_to_toggle")
+    let cycle = l.t("cycle")
+    let locked = l.t("disabled_by_the_server")
+    let title = l.t("personal_settings")
+    if page < 60 {
+        try button(ctx, view, 36, "minecraft:arrow", title, "", [], back)
+    } else {
+        try button(ctx, view, 36, "minecraft:arrow", l.t("server_settings"), "", [], back)
+    }
+    if page >= 40 and page <= 42 {
+        let settings = try LanguageFiles.of(ctx)
+        let can = f.languages and settings.auto
+        let automatic = x.locale.is_empty() or not settings.codes.contains(x.locale)
+        let number = page - 40
+        let pages = (i32.wrap(settings.codes.len()) + 10) / 11
+        try button(ctx, view, 4, "minecraft:book", l.t("language"), "",
+            [l.t("language_hint")], if can { l.t("press_esc_to_close") } else { locked.copy() }, "#FFCF72")
+        if not can { return }
+        try button(ctx, view, 10, "minecraft:compass", l.t("client_language"), if automatic { l.t("language_name") } else { String() },
+            [l.t("client_hint")], if automatic { l.t("selected") } else { l.t("select") }, if automatic { "#55FF55" } else { "#64E3DE" }, false, true)
+        for i in 0..11 {
+            let j = usize.wrap(number * 11 + i)
+            if j >= settings.codes.len() { break }
+            let code = settings.codes[j].copy()
+            let native = if j < settings.names.len() { settings.names[j].copy() } else { code.copy() }
+            let picked = x.locale == code
+            try button(ctx, view, family_slot(i + 1), if picked { "minecraft:lime_dye" } else { "minecraft:paper" },
+                native, "", [code], if picked { l.t("selected") } else { l.t("select") }, if picked { "#55FF55" } else { "#64E3DE" })
+        }
+        if number > 0 { try button(ctx, view, 42, "minecraft:spectral_arrow", l.t("previous_page"), "", [], back) }
+        if number + 1 < pages { try button(ctx, view, 44, "minecraft:spectral_arrow", l.t("next_page"), "", [], l.t("click_to_continue")) }
+    } else if page >= 50 and page <= 52 {
+        let recent = try RecentStats.of(ctx, p)
+        let scope = if page == 50 { l.t("lifetime") } else if page == 51 { l.t("session") } else { l.t("last_vein") }
+        let hint = if not f.statistics { locked.copy() } else if x.tracking { l.t("refresh_stats") } else { l.t("tracking_paused") }
+        try button(ctx, view, 4, "minecraft:nether_star", l.t("statistics"), scope.copy(), [l.t("stats_hint")], hint, "#FFCF72", false, true)
+        if not f.statistics { return }
+        let stats = if page == 50 { (try Statistics.of(ctx, p)).life } else if page == 51 { recent.session } else { recent.last }
+        let keys = [String("veins_mined"), "total_blocks", "biggest", "bonus_blocks", "xp_generated", "tool_cost"]
+        let hints = [String("veins_hint"), "total_hint", "biggest_hint", "bonus_hint", "xp_hint", "cost_hint"]
+        let icons = [String("diamond_ore"), "iron_pickaxe", "diamond", "raw_gold", "experience_bottle", "anvil"]
+        let values = [stats.veins, stats.blocks, i64(stats.largest), stats.blocks - stats.veins, stats.xp, stats.wear]
+        for i in 0..6 {
+            let slot = 11 + i * 2 + (i / 3) * 3
+            var lines: List<String> = [l.t(hints[usize.wrap(i)])]
+            if i == 5 and stats.missing > 0 { lines.push("{l.t("unmeasured")}: {stats.missing}") }
+            try button(ctx, view, slot, "minecraft:{icons[usize.wrap(i)]}", l.t(keys[usize.wrap(i)]),
+                "- {values[usize.wrap(i)]}.", lines, "", "#64E3DE", false, true)
+        }
+        try button(ctx, view, 31, "minecraft:clock", l.t("scope"), scope, [l.t("scope_hint")], cycle)
+    } else if page == 53 {
+        try button(ctx, view, 4, "minecraft:comparator", l.t("options"), "", [l.t("options_hint")], l.t("press_esc_to_close"), "#FFCF72")
+        try button(ctx, view, 10, "minecraft:spyglass", l.t("auto_preview"), switch_label(l, x.preview and f.preview),
+            [l.t("auto_hint"), l.t("manual_hint").replace("%command%", "/vm preview")], if f.preview { toggle.copy() } else { locked.copy() })
+        try button(ctx, view, 12, "minecraft:note_block", l.t("sounds"), switch_label(l, x.sounds), [l.t("sounds_hint")], toggle)
+        try button(ctx, view, 14, "minecraft:jukebox", l.t("player_volume"), "- {x.volume}%.", [l.t("player_volume_hint")], cycle, "#64E3DE", false, true)
+        try button(ctx, view, 16, "minecraft:book", l.t("tracking"), switch_label(l, x.tracking and f.statistics),
+            [l.t("tracking_hint")], if f.statistics { toggle.copy() } else { locked.copy() })
+        try button(ctx, view, 31, "minecraft:bell", l.t("test_sound"), "", [l.t("test_sound_hint")], l.t("test_sound"))
+    } else if page == 60 {
+        try button(ctx, view, 4, "minecraft:comparator", l.t("features"), "", [l.t("features_hint")], l.t("press_esc_to_close"), "#FFCF72")
+        let keys = feature_keys()
+        let labels = feature_labels()
+        let icons = [String("book"), "spyglass", "paper", "chest", "diamond_ore", "clock", "blaze_powder", "bell", "note_block", "jukebox", "echo_shard", "amethyst_shard"]
+        try button(ctx, view, 40, "minecraft:lava_bucket", l.t("feature_defaults"), "", [l.t("feature_reset_hint")], l.t("review_reset"), "#FF8875")
+        let hints = [String("stats_hint"), "auto_hint", "languages_hint", "preset_hint", "preview_limit_hint", "preview_delay_hint", "particle_hint",
+            "finish_hint", "sound_hint", "sound_hint", "volume_hint", "pitch_hint"]
+        for i in 0..keys.len() {
+            let raw = feature_value(f, keys[i])
+            let is_flag = raw == "ON" or raw == "OFF"
+            var shown = if is_flag { switch_label(l, raw == "ON") } else { raw.replace("minecraft:", "") }
+            if i == 4 { shown = quantity(l, f.preview_limit, "blocks") }
+            if i == 5 { shown = quantity(l, f.preview_cooldown, "ticks") }
+            if i >= 10 { shown = "- {raw}%." }
+            try button(ctx, view, family_slot(i32.wrap(i)), "minecraft:{icons[i]}", l.t(labels[i]), shown,
+                [l.t(hints[i])], if is_flag { toggle.copy() } else { cycle.copy() }, "#64E3DE", false, not is_flag)
+        }
+    } else if page == 61 {
+        try button(ctx, view, 4, "minecraft:chest", l.t("presets"), "", [l.t("presets_hint")], if f.presets { l.t("press_esc_to_close") } else { locked.copy() }, "#FFCF72")
+        if not f.presets { return }
+        let icons = [String("iron_pickaxe"), "shield", "emerald"]
+        let keys = preset_keys()
+        for i in 0..f.profiles.len() {
+            let v = f.profiles[i]
+            try button(ctx, view, 20 + 2 * i32.wrap(i), "minecraft:{icons[i]}", l.t(keys[i]), "",
+                ["{l.t("player_block_cap")}: {v.cap}", "{l.t("extended_cap")}: {v.extended}", "{l.t("hunger_cost")}: {switch_label(l, v.hunger)}"], l.t("review_preset"))
+        }
+    } else if page >= 62 and page <= 64 and f.presets and usize.wrap(page - 62) < f.profiles.len() {
+        let index = usize.wrap(page - 62)
+        let v = f.profiles[index]
+        let key = preset_keys()[index].copy()
+        try button(ctx, view, 4, "minecraft:book", l.t("apply_preset"), l.t(key), [l.t("preset_warning"), l.t("unchanged_hint")], l.t("press_esc_to_cancel"), "#FFCF72")
+        let keys = [String("player_block_cap"), "extended_cap", "break_speed", "normal_delay", "hunger_cost", "blocks_per_point", "minimum_reserve", "instant_xp"]
+        let values = [quantity(l, v.cap, "blocks"), quantity(l, v.extended, "blocks"), if v.instant { l.t("instant") } else { l.t("normal") },
+            quantity(l, v.interval, "ticks"), switch_label(l, v.hunger), quantity(l, v.cost, "efficiency"), reserve_label(l, v.reserve), switch_label(l, v.xp)]
+        for i in 0..keys.len() {
+            let separate = i == 0 or i == 1 or i == 3 or i == 5 or (i == 6 and v.reserve > 0)
+            try button(ctx, view, family_slot(i32.wrap(i)), "minecraft:paper", l.t(keys[i]), values[i], [l.t("changed_values")], "", "#64E3DE", false, separate)
+        }
+        try button(ctx, view, 30, "minecraft:red_dye", l.t("cancel"), "", [], back)
+        try button(ctx, view, 32, "minecraft:lime_dye", l.t("confirm"), "", [l.t("preset_warning")], l.t("click_to_confirm"))
+    } else if page == 65 {
+        try button(ctx, view, 4, "minecraft:book", l.t("feature_defaults"), "", [l.t("feature_reset_hint")], l.t("press_esc_to_cancel"), "#FFCF72")
+        try button(ctx, view, 20, "minecraft:lime_dye", l.t("keep_current_settings"), "", [], back)
+        try button(ctx, view, 24, "minecraft:red_dye", l.t("restore_from_file"), "", [l.t("feature_reset_hint")], l.t("click_to_confirm"), "#FF8875")
+    }
+}
+
+fn option_click(ctx: RegionCtx, p: Player, page: i32, slot: i32, back: bool) ! AbiError {
+    if slot == 36 { try refresh_menu(ctx, p, if page < 60 { 0 } else { 2 }); return }
+    let f = try Features.of(ctx)
+    if page >= 40 and page <= 42 {
+        let state = try LanguageFiles.of(ctx)
+        if not f.languages or not state.auto { return }
+        if slot == 42 and page > 40 { try refresh_menu(ctx, p, page - 1); return }
+        if slot == 44 and (page - 39) * 11 < i32.wrap(state.codes.len()) { try refresh_menu(ctx, p, page + 1); return }
+        if slot == 10 { try set_option(ctx, p, "language", "auto") }
+        else {
+            for i in 0..11 {
+                let j = usize.wrap((page - 40) * 11 + i)
+                if family_slot(i + 1) == slot and j < state.codes.len() {
+                    try set_option(ctx, p, "language", state.codes[j])
+                    break
+                }
+            }
+        }
+        try refresh_menu(ctx, p)
+    } else if page >= 50 and page <= 52 and f.statistics {
+        if slot == 4 { try refresh_menu(ctx, p) }
+        if slot == 31 { try refresh_menu(ctx, p, 50 + (page - 50 + (if back { 2 } else { 1 })) % 3) }
+    } else if page == 53 {
+        let x = try Extras.of(ctx, p)
+        match slot {
+            10 => try set_option(ctx, p, "preview", if x.preview { "off" } else { "on" }),
+            12 => try set_option(ctx, p, "sounds", if x.sounds { "off" } else { "on" }),
+            14 => try set_option(ctx, p, "volume", cycle_value("volume", "{x.volume}", back)),
+            16 => try set_option(ctx, p, "tracking", if x.tracking { "off" } else { "on" }),
+            31 => { try play_tone(ctx, p, f, back); return },
+            _ => return,
+        }
+        try refresh_menu(ctx, p)
+    } else if page == 60 {
+        if slot == 40 { try refresh_menu(ctx, p, 65); return }
+        let keys = feature_keys()
+        for i in 0..keys.len() {
+            if family_slot(i32.wrap(i)) != slot { continue }
+            try feature_change(ctx, p, keys[i], cycle_value(keys[i], feature_value(f, keys[i]), back))
+            try refresh_menu(ctx, p)
+            return
+        }
+    } else if page == 61 and f.presets {
+        if slot == 20 or slot == 22 or slot == 24 { try refresh_menu(ctx, p, 62 + (slot - 20) / 2) }
+    } else if page >= 62 and page <= 64 and f.presets {
+        if slot == 30 { try refresh_menu(ctx, p, 61) }
+        if slot == 32 { try apply_preset(ctx, p, usize.wrap(page - 62)); try refresh_menu(ctx, p, 1) }
+    } else if page == 65 {
+        if slot == 24 {
+            if f.base.is_empty() { return }
+            let ok(defaults) = parse_features(f.base) else return
+            var next = defaults.copy()
+            next.revision = f.revision + 1
+            try next.put(ctx)
+        }
+        if slot == 20 or slot == 24 { try refresh_menu(ctx, p, 60) }
+    }
+}
+
+fn personal_command(ctx: RegionCtx, p: Player, key: String, arg: String) ! AbiError {
+    let l = try language(ctx, p)
+    if key == "stats" or key == "statistics" {
+        if not (try Features.of(ctx)).statistics { try tell(ctx, p, error_text(l.t("disabled_option"))); return }
+        if arg == "on" or arg == "off" { try set_option(ctx, p, "tracking", arg); return }
+        let page = match arg {
+            "" | "lifetime" => 50,
+            "session" => 51,
+            "last" => 52,
+            _ => { try tell(ctx, p, error_text(l.t("invalid_option"))); return },
+        }
+        try open_menu(ctx, p, page)
+        return
+    }
+    if key == "options" or (arg.is_empty() and (key == "sounds" or key == "volume")) {
+        try open_menu(ctx, p, 53)
+        return
+    }
+    if key == "language" and arg.is_empty() { try open_menu(ctx, p, 40); return }
+    if key == "preview" and arg.is_empty() { try preview_vein(ctx, p); return }
+    try set_option(ctx, p, key, arg)
+}
+
+fn available_page(ctx: RegionCtx, page: i32) -> bool ! AbiError {
+    if page >= 40 and page <= 42 { return (try Features.of(ctx)).languages and (try LanguageFiles.of(ctx)).auto }
+    if page >= 50 and page <= 52 { return (try Features.of(ctx)).statistics }
+    if page >= 61 and page <= 64 { return (try Features.of(ctx)).presets }
+    return true
+}
+
+fn open_menu(ctx: RegionCtx, p: Player, page: i32 = 0) ! AbiError {
+    let l = try language(ctx, p)
+    if not (try UseVein.check(ctx, p)) { return }
+    if not personal_page(page) and not (try is_admin(ctx, p)) { return }
+    if not (try available_page(ctx, page)) { try tell(ctx, p, error_text(l.t("disabled_option"))); return }
+    // Changing the window title would send open_screen and recenter the
+    // pointer. The header in slot four identifies the active page instead.
+    let style = try ctx.id_resolve(REGISTRY_MENU, "minecraft:generic_9x5")
+    let view = try ctx.inventory_open_virtual(p, style, try Text.plain(l.t("chest_title")).component(ctx))
+    let view_id = try ctx.inventory_track_virtual(view, 0)
+    try menu_frame(ctx, view)
+    try render_menu(ctx, p, page, view, view_id)
+}
+
+fn refresh_menu(ctx: RegionCtx, p: Player, destination: i32 = -1) ! AbiError {
+    let saved = try Menu.of(ctx, p)
+    if saved.view_id <= 0 { return }
+    var page = if destination < 0 { saved.page } else { destination }
+    if not personal_page(page) and not (try is_admin(ctx, p)) { try close_menu(ctx, p); return }
+    if not (try available_page(ctx, page)) {
+        if destination >= 0 { return }
+        page = if personal_page(page) { 0 } else { 2 }
+    }
+    let ok(view) = ctx.inventory_edit_virtual(p, saved.view_id) else {
+        try close_menu(ctx, p)
+        try reopen_hint(ctx, p, "expired_menu")
+        return
+    }
+    // A concurrent family-list edit may have removed entire rows or pages.
+    if page >= 10 and page <= 15 {
+        let groups = (try Rules.of(ctx)).families.len()
+        let last = 9 + ((i32.wrap(groups) + 11) / 12).max(1)
+        page = page.min(last)
+    }
+    if page != saved.page or (page >= 10 and page <= 15) or page >= 40 or saved.feature_revision != (try Features.of(ctx)).revision {
+        // Reuse the frame. Clear old controls and restore the three footer
+        // panes before drawing the new page in the same atomic edit.
+        for row in 0..3 {
+            for col in 0..7 {
+                try ctx.inventory_set(view, u32.wrap(10 + row * 9 + col), [])
+            }
+        }
+        try ctx.inventory_set(view, 36, pane("cyan"))
+        try ctx.inventory_set(view, 40, pane("black"))
+        try ctx.inventory_set(view, 42, pane("black"))
+        try ctx.inventory_set(view, 44, pane("cyan"))
+    }
+    try render_menu(ctx, p, page, view, saved.view_id)
+}
+
+fn render_menu(ctx: RegionCtx, p: Player, page: i32, view: Inventory, view_id: i64) ! AbiError {
+    let l = try language(ctx, p)
+    let rules = try Rules.of(ctx)
+    let here = try ctx.player_location(p)
+    match page {
+        0 => try player_view(l, ctx, p, view, rules),
+        1 | 2 => try owner_view(l, ctx, view, rules, try ctx.world_name(World { raw: here.world }), page),
+        20 | 21 | 22 | 23 | 24 | 25 | 30 | 31 | 32 | 33 | 34 | 35 => try tool_view(l, ctx, p, view, rules, page),
+        40 | 41 | 42 | 50 | 51 | 52 | 53 | 60 | 61 | 62 | 63 | 64 | 65 => try extra_view(l, ctx, p, view, page),
+        100 => try confirm_view(l, ctx, view),
+        _ => try groups_view(l, ctx, view, rules, page),
+    }
+    let saved = Menu { feature_revision: (try Features.of(ctx)).revision, view_id: view_id, page: page, revision: rules.revision, world: here.world, prefs: (try options_snapshot(ctx, p)) }
+    try saved.put(ctx, p)
+}
+
+@on("virtual_menu")
+pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let id = e.get<i64>("view") else return
+    let phase = e.get<i32>("phase") else return
+    let current_menu = try Menu.of(ctx, p)
+    // A replacement can already be registered when the old view closes.
+    if id <= 0 or current_menu.view_id != id { return }
+    if phase == 2 or phase == 3 {
+        try Menu.clear(ctx, p)
+        return
+    }
+    if phase != 1 { return }
+    let size = e.get<i32>("size") else return
+    let slot = e.get<i32>("slot") else return
+    if size != 45 or slot < 0 or slot >= size { return }
+    let action = e.get<i32>("action") else return
+    let mouse = e.get<i32>("button") else return
+    if action != 0 or (mouse != 0 and mouse != 1) { return }
+    if not (try UseVein.check(ctx, p)) { try close_menu(ctx, p); return }
+    let page = current_menu.page
+    let admin = try is_admin(ctx, p)
+    if not personal_page(page) and not admin { try close_menu(ctx, p); return }
+    let r = try Rules.of(ctx)
+    if current_menu.prefs != (try options_snapshot(ctx, p)) or r.revision != current_menu.revision or current_menu.feature_revision != (try Features.of(ctx)).revision or (try ctx.player_location(p)).world != current_menu.world {
+        try tell(ctx, p, Text.parse("<gold>{Text.plain((try language(ctx, p)).t("changed_menu")).markup}"))
+        try refresh_menu(ctx, p)
+        return
+    }
+    let arg = if mouse == 0 { String("next") } else { String("prev") }
+    if page >= 40 and page <= 65 { try option_click(ctx, p, page, slot, mouse == 1); return }
+    if page == 0 {
+        if slot == 19 { try refresh_menu(ctx, p, 40); return }
+        if slot == 25 { try refresh_menu(ctx, p, 50); return }
+        if slot == 44 { try refresh_menu(ctx, p, 53); return }
+        if slot == 22 { try refresh_menu(ctx, p, 30); return }
+        if slot == 33 and admin { try refresh_menu(ctx, p, 1); return }
+        if (slot == 14 and r.footing) or (slot == 15 and not r.feedback) { return }
+        let key = match slot {
+            11 => String("mode"),
+            12 => String("limit"),
+            13 => String("reserve"),
+            14 => String("footing"),
+            15 => String("feedback"),
+            29 => String("reset"),
+            31 => String("stop"),
+            _ => return,
+        }
+        try change_player(ctx, p, key, if slot >= 29 { String() } else { arg.copy() })
+        if key == "stop" or current_menu.prefs == (try options_snapshot(ctx, p)) { return }
+        try refresh_menu(ctx, p)
+    } else if page >= 20 and page <= 35 {
+        try tool_click(ctx, p, page, slot, r)
+    } else {
+        try owner_click(ctx, p, page, slot, arg, r)
+    }
+}
+
+// The Bridge's optional UI service accepts live player handles only.
+// An unknown client stays on the regular chest path.
+@service_fn(service: "bedrock_ui", version: "1.0.0", index: 0, answer: "i32")
+pub struct FormFeatures {
+    pub player: u64
+}
+
+@service_fn(service: "bedrock_ui", version: "1.0.0", index: 1, answer: "u64")
+pub struct SimpleForm {
+    pub player: u64
+    pub title: String
+    pub body: String
+    pub buttons: List<String>
+}
+
+@service_fn(service: "bedrock_ui", version: "1.0.0", index: 2, answer: "i32")
+pub struct FormPoll {
+    pub player: u64
+    pub request: u64
+}
+
+@session(per: Owner.Player)
+pub struct FormToken {
+    pub serial: i64 = 0
+    pub deadline: i64 = 0
+    pub page: i32 = 0
+    pub revision: i64 = 0
+    pub world: u64 = 0
+    pub keys: List<String> = []
+    pub prefs: List<u8> = []
+}
+
+@nbt
+pub struct PendingForm {
+    pub form: SimpleForm
+    pub serial: i64
+    pub ticket: u64 = 0
+    pub remaining: i32 = 65
+}
+
+fn request_menu(ctx: RegionCtx, p: Player, page: i32 = 0) ! AbiError {
+    let l = try language(ctx, p)
+    if not (try UseVein.check(ctx, p)) { return }
+    let admin = try is_admin(ctx, p)
+    if page != 0 and not admin { return }
+    let now = try ctx.server_tick()
+    let prev = try FormToken.of(ctx, p)
+    if prev.deadline > now { return }
+    let r = try Rules.of(ctx)
+    let s = try Settings.of(ctx, p)
+    let here = try ctx.player_location(p)
+    var token = FormToken { serial: prev.serial + 1, deadline: now + 680, revision: r.revision,
+        world: here.world, page: page, prefs: try options_snapshot(ctx, p) }
+    var panel = SimpleForm { player: p.raw, title: l.t("chest_title"), buttons: [],
+        body: l.t("form_personal").replace("%command%", "/vm tools") }
+    if page == 0 {
+        let cap = try cap_for(ctx, p, r)
+        token.keys = ["mode", "limit", "reserve", "footing", "feedback", "stop", "reset"]
+        panel.buttons = ["{l.t("mode")} - {l.t(s.mode)}", "{l.t("block_limit")} {l.t("limit_count").replace("%count%", "{s.limit.min(cap)}").replace("%cap%", "{cap}")}",
+            "{l.t("tool_reserve")} {form_reserve(l, s.reserve.max(r.reserve))}", "{l.t("footing")} - {switch_label(l, s.footing or r.footing)}",
+            "{l.t("mining_feedback")} - {switch_label(l, s.feedback and r.feedback)}", l.t("stop_this_vein"), l.t("restore_personal_defaults")]
+        for key in ["language", "statistics", "options"] { token.keys.push(String(key)); panel.buttons.push(l.t(String(key))) }
+        if admin { token.keys.push("server"); panel.buttons.push(l.t("server_settings")) }
+    } else if page == 1 {
+        let speed = if r.instant { l.t("instant") } else { l.t("normal") }
+        panel.title = "{l.name} | {l.t("server")}"
+        panel.body = l.t("form_server")
+        token.keys = ["enabled", "instant", "interval", "radius", "max_blocks", "extended_max", "costs", "personal"]
+        panel.buttons = ["{l.t("vein_mining")} - {switch_label(l, r.enabled)}", "{l.t("break_speed")} - {speed}", "{l.t("normal_delay")}: {r.interval}",
+            "{l.t("radius")}: {r.radius}", "{l.t("player_block_cap")}: {r.cap}", "{l.t("extended_cap")}: {r.extended}", l.t("costs_and_protections"), l.t("personal_settings")]
+    } else if page == 2 {
+        panel.title = "{l.name} | {l.t("costs_and_protections")}"
+        panel.body = l.t("form_costs")
+        token.keys = ["hunger", "hunger_cost", "enchant", "instant_xp", "reserve", "sound", "footing", "feedback", "more"]
+        panel.buttons = ["{l.t("hunger")} - {switch_label(l, r.hunger)}", "{l.t("blocks_per_food_point")}: {r.hunger_cost}",
+            "{l.t("require_enchantment")} - {switch_label(l, r.enchant)}", "{l.t("instant_xp")} - {switch_label(l, r.instant_xp)}", "{l.t("minimum_reserve")} {form_reserve(l, r.reserve)}",
+            "{l.t("reserve_sound")} - {switch_label(l, r.sound)}", "{l.t("require_footing")} - {switch_label(l, r.footing)}",
+            "{l.t("allow_feedback")} - {switch_label(l, r.feedback)}", l.t("ores_and_worlds")]
+    } else {
+        panel.title = "{l.name} | {l.t("ores_and_worlds")}"
+        panel.body = l.t("form_worlds").replace("%command%", "/vm admin help")
+        token.keys = ["ancient_debris", "worlds", "hold_sneak", "groups", "tools", "server"]
+        let world = try ctx.world_name(World { raw: here.world })
+        let allowed = allows_world(r, world)
+        panel.buttons = ["{l.t("ancient_debris")} - {switch_label(l, r.ancient_debris)}", "{l.t("current_world")} - {switch_label(l, allowed)}",
+            "{l.t("hold_sneak")} - {switch_label(l, r.hold_sneak)}", l.t("block_families_chest"), l.t("server_tools_chest"), l.t("server_settings")]
+    }
+    let pending = PendingForm { form: panel, serial: token.serial }
+    try close_menu(ctx, p)
+    _ = try PollForm.after(ctx, TaskOn.Global, 1, 0, to_bytes(pending.to_nbt()))
+    try token.put(ctx, p)
+}
+
+fn form_reply(ctx: GlobalCtx, state: PendingForm, index: i32) ! AbiError {
+    let p = Player { raw: state.form.player }
+    let data = Tag.LongArray([i64.wrap(p.raw), state.serial, i64(index)])
+    _ = try ApplyForm.after(ctx, TaskOn.Player(p), 1, 0, to_bytes(data))
+}
+
+// A ticket is polled only by its original caller, until the first terminal result.
+@task
+pub fn poll_form(ctx: GlobalCtx, data: List<u8>) ! AbiError {
+    let ok(waiting) = PendingForm.from_nbt(try from_bytes(data)) else return
+    let p = Player { raw: waiting.form.player }
+    let ok(true) = ctx.player_online(p) else return
+    var state = waiting.copy()
+    let fallback = if state.ticket == 0 { -3 } else { -2 }
+    let ok(true) = ctx.has_feature(FEATURE_SERVICES) else { try form_reply(ctx, state, fallback); return }
+    let ok(api) = FormFeatures.lookup(ctx, String("bedrock_identity")) else { try form_reply(ctx, state, fallback); return }
+    if state.ticket == 0 {
+        let query = FormFeatures { player: p.raw }
+        let ok(flags) = query.call(ctx, api) else { try form_reply(ctx, state, -3); return }
+        if (flags & 3) != 3 { try form_reply(ctx, state, -3); return }
+        let ok(ticket) = state.form.call(ctx, api) else { try form_reply(ctx, state, -3); return }
+        if ticket == 0 or ticket > 0x7fffffffffffffffu64 { try form_reply(ctx, state, -3); return }
+        state.ticket = ticket
+        _ = try PollForm.after(ctx, TaskOn.Global, 5, 0, to_bytes(state.to_nbt()))
+        return
+    }
+    let query = FormPoll { player: p.raw, request: state.ticket }
+    let ok(index) = query.call(ctx, api) else { try form_reply(ctx, state, -2); return }
+    if index == -1 and state.remaining > 1 {
+        state.remaining -= 1
+        _ = try PollForm.after(ctx, TaskOn.Global, 10, 0, to_bytes(state.to_nbt()))
+        return
+    }
+    let selected = if index >= 0 and usize.wrap(index) < state.form.buttons.len() { index } else { -2 }
+    try form_reply(ctx, state, selected)
+}
+
+@task
+pub fn apply_form(ctx: RegionCtx, data: List<u8>) ! AbiError {
+    let Tag.LongArray(ids) = try from_bytes(data) else return
+    if ids.len() != 3 { return }
+    let p = Player { raw: u64.wrap(ids[0]) }
+    let token = try FormToken.of(ctx, p)
+    if token.serial != ids[1] or token.deadline <= (try ctx.server_tick()) { return }
+    try (FormToken { serial: token.serial }).put(ctx, p)
+    if not (try UseVein.check(ctx, p)) { return }
+    if token.page != 0 and not (try is_admin(ctx, p)) { return }
+    if ids[2] == -3 {
+        if let err(_) = open_menu(ctx, p, token.page.min(1)) {
+            if token.page == 0 { try help_text(ctx, p) } else { try owner_help(ctx, p) }
+        }
+        return
+    }
+    if ids[2] < 0 or usize.wrap(ids[2]) >= token.keys.len() { return }
+    if token.world != (try ctx.player_location(p)).world or token.revision != (try Rules.of(ctx)).revision or
+        token.prefs != (try options_snapshot(ctx, p)) {
+        try reopen_hint(ctx, p, "changed_form")
+        return
+    }
+    let key = token.keys[usize.wrap(ids[2])].copy()
+    match key {
+        "language" => try open_menu(ctx, p, 40),
+        "statistics" => try open_menu(ctx, p, 50),
+        "options" => try open_menu(ctx, p, 53),
+        "personal" => try request_menu(ctx, p),
+        "server" => try request_menu(ctx, p, 1),
+        "costs" => try request_menu(ctx, p, 2),
+        "more" => try request_menu(ctx, p, 3),
+        "groups" => try open_menu(ctx, p, 10),
+        "tools" => try open_menu(ctx, p, 20),
+        _ => {
+            if token.page == 0 {
+                try change_player(ctx, p, key, if key == "stop" or key == "reset" { String() } else { String("next") })
+            } else {
+                try change_owner(ctx, p, key, "next")
+            }
+            if key != "stop" { try request_menu(ctx, p, token.page) }
+        },
+    }
+}

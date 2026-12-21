@@ -1,0 +1,53 @@
+name: Bug report
+description: Report a reproducible problem with Lux VeinMiner.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check existing issues first. Remove player names, UUIDs, addresses, access keys and unrelated log lines before posting.
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Include Lux VeinMiner, Calcite build or commit, and Minecraft version.
+      placeholder: "0.7.1, acc7ed48, Java 26.4.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Plugin runtime
+      options:
+        - Sandboxed Wasm
+        - Trusted native
+        - Unsure
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: For mining, include the tool, enchantments, block layout, distance and whether you moved. For menus, include the clicks and whether the account had operator access.
+      placeholder: |
+        1. Place three diamond ores in a straight line.
+        2. Sneak and mine the middle ore with an iron pickaxe.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+      description: Include the hotbar message or relevant error if available.
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Relevant settings
+      description: Include /vm status, any changed server rules and protection plugins. Omit private details.

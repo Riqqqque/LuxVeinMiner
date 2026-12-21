@@ -1,0 +1,51 @@
+# VeinMiner | Optional features
+# Edit plugins/veinminer/files/features.toml, then /calcite plugin reload veinminer.
+# A changed file replaces feature overrides. Mining rules change only on preset confirmation.
+languages = true
+statistics = true
+preview = true
+presets = true
+
+# Players opt in to automatic previews. These limits also apply to /vm preview.
+preview_limit = 12             # 1 to 16 blocks
+preview_cooldown = 30          # 10 to 200 ticks
+particle = "minecraft:happy_villager"
+
+# Reserve warnings still respect the sound switch in config.toml.
+completion = false
+warning_tone = "minecraft:block.note_block.pling"
+finish_tone = "minecraft:entity.experience_orb.pickup"
+volume = 65                    # 0 to 100 percent
+pitch = 130                    # 50 to 200 percent
+
+# Presets only change the eight listed mining settings.
+# Keep extended_max at least max_blocks. Reserve can be 0, 1, 3 or 5.
+[survival]
+max_blocks = 32
+extended_max = 32
+instant = true
+interval = 2
+hunger = false
+hunger_cost = 4
+reserve = 1
+instant_xp = false
+
+[hardcore]
+max_blocks = 8
+extended_max = 12
+instant = false
+interval = 5
+hunger = true
+hunger_cost = 2
+reserve = 3
+instant_xp = false
+
+[economy]
+max_blocks = 12
+extended_max = 16
+instant = true
+interval = 2
+hunger = true
+hunger_cost = 6
+reserve = 1
+instant_xp = true

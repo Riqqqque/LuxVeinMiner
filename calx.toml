@@ -1,0 +1,7 @@
+[package]
+name = "veinminer"
+version = "0.7.1"
+allow_unsafe_modules = ["calcite.abi"]
+
+[dependencies]
+calcite = { path = "../sdk" }
