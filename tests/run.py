@@ -13,7 +13,7 @@ FIXTURE = BASE / "fixture"
 def suite(client, logname, *options):
     live = BASE / "live.log"
     with live.open("wb") as log:
-        host = subprocess.Popen([BASE / "stock071/calcite.exe"], cwd=FIXTURE, stdin=subprocess.PIPE,
+        host = subprocess.Popen([BASE / "stock08/calcite.exe"], cwd=FIXTURE, stdin=subprocess.PIPE,
                                 stdout=log, stderr=subprocess.STDOUT,
                                 creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
         try:
@@ -43,14 +43,18 @@ def suite(client, logname, *options):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disposable", required=True, action="store_true")
-    extras = ("batches", "features", "languages", "materials_xp", "max_cap", "pacing", "preview", "tools_policy")
+    extras = ("batches", "enchant", "features", "languages", "materials_xp", "max_cap", "pacing", "preview", "tools_policy",
+              "stock_safety", "stock_regression", "stock_large")
     parser.add_argument("--suite", choices=("core", *extras), default="core")
+    parser.add_argument("--size", type=int, choices=(32, 1000, 2000), help="Run one stock_large shape")
     args = parser.parse_args()
+    if args.size and args.suite != "stock_large":
+        parser.error("--size requires --suite stock_large")
     cfg = (FIXTURE / "server.properties").read_text().splitlines()
     if not {"server-ip=127.0.0.1", "server-port=25579", "online-mode=false"}.issubset(cfg):
         raise SystemExit("Expected the local disposable test fixture on port 25579")
     if args.suite != "core":
-        suite(args.suite + ".py", args.suite + "-server.log")
+        suite(args.suite + ".py", args.suite + "-server.log", *(["--size", str(args.size)] if args.size else []))
         if args.suite == "features":
             suite("features.py", "restore-server.log", "--restore")
         sys.exit(0)

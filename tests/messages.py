@@ -91,7 +91,7 @@ def check_help_links(client, command, *, cap, admin, owner=False, languages=True
         expected.append(("/vm admin instant_xp on", "/vm admin instant_xp on"))
         expected.extend((k, f"/vm admin {k} ") for k in (
             "max_blocks", "extended_max", "interval", "radius", "reserve", "hunger_cost"))
-        expected.extend([("worlds <list>", "/vm admin worlds "), ("family", "/vm admin family "),
+        expected.extend([("world <name>", "/vm admin world "), ("worlds <list>", "/vm admin worlds "), ("family", "/vm admin family "),
                          ("add", "/vm admin add "), ("remove <ids>", "/vm admin remove ")])
         expected.extend([("/vm admin features", "/vm admin features"), ("/vm admin preset", "/vm admin preset")])
     else:
@@ -138,7 +138,7 @@ def check(c):
                    "Toggle Values: on or off | Example: /vm admin instant_xp on")
             expect(c, alias + " admin status",
                    "Vein Mining: ON | Break Speed: Instant | Hold Sneak: OFF",
-                   "Player Block Cap: 32 | Extended Cap: 32 | Search Radius: 6",
+                   "Player Block Cap: 32 | Extended Cap: 32 | Search Radius: 16",
                    "Hunger Cost: OFF | Blocks per Point: 4 | Instant XP: OFF",
                    "Worlds: All | Excluded Worlds: None", "Enabled Families: 60 | Revision:", status=True)
             check_help_links(c, alias + " help", cap=32, admin=True)
@@ -159,7 +159,15 @@ def check(c):
         expect(c, "vm admin max_blocks 9", "Player Block Cap: 9 | Extended Cap: 32", status=True)
         expect(c, "vm status", "Limit: 9 | Reserve: OFF", "Server Cap: 9", status=True)
         expect(c, "vm reserve 2", "Reserve Options: 0, 1, 3, 5 | Server Minimum: 0", status=True)
-        expect(c, "vm admin interval 0", "Block Caps: 2–64 | Radius: 1–6 | Interval: 1–20")
+        for invalid in ("interval 0", "radius 17", "max_blocks 2001", "extended_max 2001"):
+            expect(c, "vm admin " + invalid, "Block Caps: 2–2000 | Radius: 1–16 | Interval: 1–20")
+        expect(c, "vm admin status", "Player Block Cap: 9 | Extended Cap: 32 | Search Radius: 16", status=True)
+        expect(c, "vm admin extended_max 2000", "Extended Cap: 2000", status=True)
+        expect(c, "vm admin max_blocks 1000", "Player Block Cap: 1000 | Extended Cap: 2000", status=True)
+        expect(c, "vm limit 1000", "Limit: 1000", "Server Cap: 1000", status=True)
+        expect(c, "vm limit 1001", "Choose 2 to 1000 blocks.")
+        expect(c, "vm admin max_blocks 9", "Player Block Cap: 9 | Extended Cap: 2000", status=True)
+        expect(c, "vm status", "Limit: 9", "Server Cap: 9", status=True)
         print("PASS live limits, stop, OFF values and validation feedback", flush=True)
 
         expect(c, "vm admin axes iron,diamond", "Pickaxes: All | Axes: Iron, Diamond | Shovels: All", status=True)

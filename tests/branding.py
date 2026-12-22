@@ -37,7 +37,14 @@ def check(folder, archive=None):
     assert not tag["replace"] and "veinminer:vein_miner" in tag["values"]
     if archive:
         with zipfile.ZipFile(archive) as z:
-            assert z.testzip() is None and z.read("plugin.toml") == manifest
+            assert z.testzip() is None
+            packaged = tomllib.loads(z.read("plugin.toml").decode())
+            listing = packaged.pop("directory", None)
+            assert packaged == meta
+            if listing is not None:
+                for field in ("description_file", "translations_file"):
+                    name = listing[field]
+                    assert z.read(name) == (folder / "store" / name).read_bytes()
             assert z.read("plugin.wasm").startswith(b"\x00asm")
             for path in data.rglob("*.json"):
                 assert z.read(path.relative_to(data.parent).as_posix()) == path.read_bytes()

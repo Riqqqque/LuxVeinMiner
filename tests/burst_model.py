@@ -1,50 +1,92 @@
-"""Exhaust the small, ordered receipt model used by submit and linked_allowed.
+"""Check bounded models of batch mining, host dependencies and paged receipts.
 
-The server serially tests each candidate and delivers its result before testing
-the next. A missing or mismatched receipt cannot authorize later candidates.
-The live audit checks that this ordering holds for the tested Calcite build.
+The fixture tests exercise the real server. These models also cover ticket
+partitions and partial outcomes that are hard to force on a live host.
 """
 from itertools import product
 from pathlib import Path
 
 source = (Path(__file__).resolve().parents[1] / "veinminer.calx").read_text(encoding="utf-8")
-assert "let burst = 1" in source
-assert "receipt(ctx, c, i - 1) else return false" in source
-assert 'if prev != "mined" { return false }' in source
-assert ".min((left - reserve) / c.wear.max(1)).min(c.cap - c.count)" in source
-checks = 0
-broken = None
-longest = 0
-for size in range(1, 7):
-    # S = success, F = denied/stale, L = mined but receipt lost,
-    # X = unrelated callback (the requested break did not happen).
-    for events in product("SFLX", repeat=size):
-        prefix = 0
-        while prefix < size and events[prefix] == "S":
-            prefix += 1
-        expected = prefix + (prefix < size and events[prefix] == "L")
-        mined = confirmed = 0
-        allow = True
-        for event in events:
-            mined += allow and event in "SL"
-            allow = allow and event == "S"
-            confirmed += allow
-        assert (mined, confirmed) == (expected, prefix)
-        if broken is None and sum(e in "SL" for e in events) > expected:
-            broken = events
-        longest = max(longest, confirmed)
-        checks += 1
-assert broken and longest == 6
-print(f"PASS {checks} ordered schedules up through 6 requests, missing guard rejected by {broken}")
-# The bound saturates at 6. Any larger headroom or capacity has the same result.
-for burst, room, uses, reserve, wear in product((1, 2, 3, 6), range(64), range(20),
-                                               (0, 1, 3, 5), (1, 2, 3)):
-    batch = max(0, min(burst, (uses - reserve) // wear, room))
-    assert batch <= room
-    for damage in range(batch*wear+1):  # Unbreaking can save any subset
-        assert uses - damage >= min(uses, reserve)
-assert 2 - 2 < 1 and 2 > 1  # Old check misses the last two-point sword swing.
-print("PASS inclusive caps, reserve 0/1/3/5 and 1/2/3 durability per swing")
+for fragment in (
+    "MAX_TOTAL_BLOCKS: i32 = 2000", "MAX_SEARCH_RADIUS: i32 = 16",
+    "queue_breaks(ctx,", "poll_breaks(ctx,", "page.complete()",
+    "outcome.reason == \"mined\"", "c.offset += 1",
+    "c.count + i32.wrap(targets.len()) > c.cap",
+    "let budget = (c.cap - c.count).min(if c.instant { c.ticket_size } else { 1 })",
+    "if c.diagonal { 26 } else { 6 }",
+):
+    assert fragment in source, fragment
+
+
+def settle(parents, valid):
+    # One-based indices only refer to an earlier target in this ticket.
+    mined = {0}
+    results = []
+    for target, parent in enumerate(parents, 1):
+        assert 0 <= parent < target
+        if parent not in mined:
+            results.append("blocked")
+        elif target not in valid:
+            results.append("denied")
+        else:
+            results.append("mined")
+            mined.add(target)
+    return results
+
+
+def consume(results, pages):
+    # Every settled result advances the cursor. A pending page advances none.
+    offset = 0
+    confirmed = []
+    for length in pages:
+        assert 0 <= length <= 64
+        if offset == len(results):
+            break
+        for outcome in results[offset:offset + length]:
+            offset += 1
+            if outcome == "mined":
+                confirmed.append(offset)
+    return confirmed, offset, offset == len(results)
+
+
+# Every possible one-parent forest through five targets. Check against an
+# independent ancestor walk, including denied branches, forks and chained links.
+cases = 0
+for size in range(1, 6):
+    for parents in product(*(range(i + 1) for i in range(size))):
+        for mask in range(1 << size):
+            valid = {i + 1 for i in range(size) if mask & (1 << i)}
+            wanted = []
+            for target in sorted(valid):
+                ancestor = parents[target - 1]
+                while ancestor in valid:
+                    ancestor = parents[ancestor - 1]
+                if not ancestor:
+                    wanted.append(target)
+            outcomes = settle(parents, valid)
+            for split in range(size + 1):
+                ready = [n for n in wanted if n <= split]
+                assert consume(outcomes, [0, split, 0]) == (ready, split, split == size)
+                assert consume(outcomes, [split, 0, 64]) == (wanted, size, True)
+                cases += 1
+assert settle([0, 0, 1, 2], {2, 3, 4}) == ["denied", "mined", "blocked", "mined"]
+mixed = ["mined", "stale", "blocked", "denied", "out_of_reach"] * 26
+assert consume(mixed, [64, 0, 64, 2]) == (list(range(1, 131, 5)), 130, True)
+print(f"PASS {cases} branch and receipt partitions, including pending and denied results")
+
+
+# The host checks reserve before every swing, including wear greater than
+# one. Unbreaking may save any part of the cost. Walk all reachable uses.
+for reserve, wear in product((0, 1, 3, 5), (1, 2, 3)):
+    for uses in range(20):
+        accepted = uses >= reserve + wear
+        if accepted:
+            for damage in range(wear + 1):
+                assert uses - damage >= reserve
+        else:
+            assert uses - wear < reserve
+assert 2 - 2 < 1 and 2 > 1
+print("PASS reserve 0/1/3/5 and 1/2/3 durability per swing")
 for owner, player in product(range(128), repeat=2):
     effective = owner & player
     for i in range(7):
@@ -54,51 +96,48 @@ for owner, player in product(range(128), repeat=2):
 assert (1 | 2) != (1 & 2)
 print("PASS 16,384 pairs of owner and personal material masks")
 
-# Successful chains must produce each position once, regardless of grouping.
-for cap, size, instant in product(range(2, 65), range(1, 66), (False, True)):
-    count, order = 1, [0]
-    while count < min(size, cap):
-        burst = 1
-        end = min(count + burst, size, cap)
-        assert count < end <= count + 1
-        order.extend(range(count, end))
-        count = end
-    assert order == list(range(min(size, cap)))
-print("PASS 8,190 bounded vein sizes, caps and speed settings")
-
-# One missed confirmation cannot authorize a sibling or a retry. A range
-# failure removes that target alone. Explore every outcome on a small fork
-# with a shared descendant, using a separate reachability search as oracle.
-assert "c.expanded < c.count and c.expanded < scan_end" in source
-assert 'if note == "Out of Reach" and c.distant.len() < 64' in source
-assert 'if c.queue.len() >= usize.wrap(c.cap)' not in source
-assert 'if now - c.sent < 24 { return }' in source
-graph = ((1, 2, 3), (0, 4), (0, 4, 5), (0, 6), (1, 2), (2,), (3,))
+# Each ticket reuses the original cap. Count the direct harvest once.
+# A follow-up ticket may only start at a confirmed anchor.
 cases = 0
-for mask, cap in product(range(64), range(2, 8)):
-    reachable = {0}
-    for _ in graph:
-        reachable |= {v for u in reachable for v in graph[u] if v and mask & (1 << (v - 1))}
-    queue, skipped, count, expanded = [0], set(), 1, 0
-    while count < cap:
-        if count == len(queue):
-            if expanded == count:
-                break
-            for v in graph[queue[expanded]]:
-                if v not in queue and v not in skipped:
-                    queue.append(v)
-            expanded += 1
-            continue
-        v = queue[count]
-        if mask & (1 << (v - 1)):
-            count += 1
-        else:
-            skipped.add(queue.pop(count))
-    assert len(queue) <= cap + 5
-    assert len(set(queue[:count])) == count == min(cap, len(reachable))
-    assert set(queue[:count]) <= reachable and skipped.isdisjoint(queue)
-    cases += 1
-print(f"PASS {cases} branch reachability and cap cases")
+for cap, room in product(range(2, 2001), range(1, 33)):
+    for count in {1, cap // 2, cap - 1, cap}:
+        batch = min(room, cap - count)
+        assert 0 <= batch <= room and count + batch <= cap
+        assert batch == room or count + batch == cap
+        cases += 1
+for cap in (2, 32, 64, 65, 1000, 1025, 2000):
+    for size in (1, cap - 1, cap, cap + 1):
+        for step in (1, 8, 32):
+            mined = [0]
+            while len(mined) < min(size, cap):
+                start = len(mined)
+                ticket = range(start, min(start + step, size, cap))
+                assert ticket[0] - 1 == mined[-1]
+                mined.extend(ticket)
+            assert mined == list(range(min(size, cap)))
+print(f"PASS {cases} cap and ticket boundaries through 2000 blocks")
+
+# Check the six faces, twelve edges and eight corners in the discovery order.
+directions = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+for n in range(20):
+    a = 1 if n & 1 else -1
+    b = 1 if n & 2 else -1
+    directions.append((a, b, 0) if n < 4 else (a, 0, b) if n < 8 else
+                      (0, a, b) if n < 12 else (a, b, -1 if n < 16 else 1))
+expected = set(product(range(-1, 2), repeat=3)) - {(0, 0, 0)}
+assert set(directions) == expected and len(directions) == len(expected)
+assert set(directions[:-1]) != expected
+print("PASS 26 distinct touching neighbors")
+
+# Every coordinate in the search cube round trips to a distinct key.
+keys = set()
+for x, y, z in product(range(-16, 17), repeat=3):
+    key = (x + 16) + 64 * (z + 16) + 4096 * (y + 16)
+    assert key not in keys
+    keys.add(key)
+    assert ((key & 63) - 16, (key >> 12) - 16, ((key >> 6) & 63) - 16) == (x, y, z)
+assert len(keys) == 33 ** 3
+print(f"PASS {len(keys)} unique relative positions")
 
 # For an unchanged maximum and surviving tool, wear measured directly
 # before pickup equals the drop in remaining uses, even with Unbreaking.

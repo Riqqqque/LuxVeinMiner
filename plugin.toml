@@ -1,5 +1,5 @@
 id = "veinminer"
 name = "Lux VeinMiner"
-version = "0.7.1"
-api_version = "1.5"
-capabilities = ["events", "commands", "persistence", "files", "virtual", "mine_as_player", "protect_mining", "world_write", "messaging"]
+version = "0.8.0"
+api_version = "1.6"
+capabilities = ["events", "commands", "persistence", "files", "virtual", "mine_as_player", "mine_from_origin", "protect_mining", "world_write", "messaging"]

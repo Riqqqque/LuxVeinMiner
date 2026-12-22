@@ -1,0 +1,100 @@
+// Compiled together with VeinMiner in the temporary build directory.
+import calcite.kit.{BreakOutcome}
+import std.nbt.{parse_snbt}
+
+fn verify_receipts() ! AbiError {
+    let ctx = RegionCtx { token: 0 }
+    let p = Player { raw: 1 }
+    let root = BlockPos { x: 123, y: -9, z: -4 }
+    var f = Frontier { anchors: [key_of(root, root)] }
+    var c = Chain { count: 1, cap: 7, root: root, origin: 120 }
+    for i in 0..6 { c.pending.push(key_of(root, neighbor(root, i))) }
+    var page = BreakBatch { origin: 120, count: 6, offset: 0, results: [] }
+    assert(try account_page(ctx, p, mut c, mut f, page))
+    assert(c.offset == 0 and c.count == 1)
+    page.results.push(BreakOutcome { pos: neighbor(root, 0), op: 121, reason: "mined" })
+    page.results.push(BreakOutcome { pos: neighbor(root, 1), op: 122, reason: "denied" })
+    page.results.push(BreakOutcome { pos: neighbor(root, 2), op: 0, reason: "blocked" })
+    assert(try account_page(ctx, p, mut c, mut f, page))
+    assert(not (try account_page(ctx, p, mut c, mut f, page)))
+    assert(c.count == 2 and c.offset == 3 and f.anchors.len() == 2 and f.rejected.len() == 2)
+    page.offset = 3
+    page.results.clear()
+    page.results.push(BreakOutcome { pos: neighbor(root, 3), op: 0, reason: "stale" })
+    page.results.push(BreakOutcome { pos: neighbor(root, 4), op: 124, reason: "mined" })
+    page.results.push(BreakOutcome { pos: neighbor(root, 5), op: 0, reason: "tool_changed" })
+    page.origin = 119
+    assert(not (try account_page(ctx, p, mut c, mut f, page)))
+    page.origin = 120
+    assert(try account_page(ctx, p, mut c, mut f, page))
+    assert(page.complete() and c.count == 3 and c.offset == 6 and f.anchors.len() == 3 and f.rejected.len() == 4)
+    assert(c.failure == "Protected" and c.terminal == "Tool Changed")
+    println("PASS pending, partial, replayed, failed and interrupted mining receipts")
+}
+
+// Hiding must be reversible and leave every other part of the item alone.
+fn verify_enchantment() {
+    round_trip("\{'id':'minecraft:diamond_pickaxe','count':1,'components':\{'minecraft:enchantments':\{'veinminer:vein_miner':1\}\}\}")
+    round_trip("\{'id':'minecraft:diamond_pickaxe','count':1,'components':\{'minecraft:damage':7,'minecraft:enchantments':\{'minecraft:unbreaking':3,'veinminer:vein_miner':1\},'minecraft:custom_data':\{'other:key':5\}\}\}")
+    round_trip("\{'id':'minecraft:enchanted_book','count':1,'components':\{'minecraft:stored_enchantments':\{'veinminer:vein_miner':1\}\}\}")
+    round_trip("\{'id':'minecraft:shulker_box','count':1,'components':\{'minecraft:container':[\{'slot':0,'item':\{'id':'minecraft:stone','count':3\}\},\{'slot':4,'item':\{'id':'minecraft:bundle','count':1,'components':\{'minecraft:bundle_contents':[\{'id':'minecraft:iron_axe','count':1,'components':\{'minecraft:enchantments':\{'veinminer:vein_miner':1\}\}\}]\}\}\}]\}\}")
+    for raw in ["\{'id':'minecraft:stone','count':3\}", "\{'id':'minecraft:iron_axe','count':1,'components':\{'minecraft:enchantments':\{'minecraft:unbreaking':3\}\}\}"] {
+        let ok(item) = parse_snbt(String(raw)) else panic("bad test item")
+        assert(swap_enchantment(item, false) == none and swap_enchantment(item, true) == none)
+    }
+    println("PASS enchantment hidden and restored through tools, books, shulkers and bundles")
+}
+
+fn round_trip(raw: str) {
+    let ok(item) = parse_snbt(String(raw)) else panic("bad test item")
+    let hidden = swap_enchantment(item, false) ?? panic("nothing hidden")
+    let bytes = to_bytes(hidden.copy())
+    assert(mentions(to_bytes(item.copy()), "veinminer:vein_miner"))
+    assert(not mentions(bytes, "veinminer:vein_miner") and mentions(bytes, "veinminer:hidden"))
+    assert(swap_enchantment(hidden, false) == none)
+    let shown = swap_enchantment(hidden, true) ?? panic("nothing restored")
+    assert(not mentions(to_bytes(shown.copy()), "veinminer:hidden"))
+    assert(shown == item)
+    assert(swap_enchantment(shown, true) == none)
+}
+
+pub fn main() ! String {
+    verify_enchantment()
+    if let err(_) = verify_receipts() { fail "Unexpected host call" }
+    let base = try parse_rules("")
+    assert(base.cap == 32 and base.extended == 32 and base.radius == 16 and base.instant)
+    let high = try parse_rules("max_blocks = 1000\nextended_max = 2000\nticket_size = 32\nradius = 16")
+    assert(high.cap == 1000 and high.extended == 2000 and high.ticket_size == 32)
+    for bad in [String("radius = 17"), "ticket_size = 33", "ticket_size = 0", "max_blocks = 1", "extended_max = 2001"] {
+        if let ok(_) = parse_rules(bad) { fail "accepted {bad}" }
+    }
+    for max in 2..2001 {
+        let steps = block_steps(max)
+        var previous = max
+        for n in steps {
+            assert(block_choice("next", previous, max) == n)
+            assert(block_choice("prev", n, max) == previous)
+            previous = n
+        }
+        assert(previous == max)
+        assert(block_choice("{max}", 2, max) == max)
+        assert(block_choice("{max + 1}", 2, max) == -1)
+    }
+    let root = BlockPos { x: -5590, y: -19, z: 738 }
+    for k in 0..35937 {
+        let p = BlockPos { x: root.x + k % 33 - 16, y: root.y + (k / 33) % 33 - 16, z: root.z + k / 1089 - 16 }
+        assert(same(p, position(root, key_of(root, p))))
+    }
+    var seen = Set<i32>()
+    for i in 0..26 {
+        let p = neighbor(root, i)
+        let x = p.x - root.x
+        let y = p.y - root.y
+        let z = p.z - root.z
+        let d = x * x + y * y + z * z
+        assert(d == (if i < 6 { 1 } else if i < 18 { 2 } else { 3 }))
+        assert(not seen.contains(key_of(root, p)))
+        seen.insert(key_of(root, p))
+    }
+    println("PASS compiled plugin config, 1999 menu caps, 35937 position round trips and 26 neighbors")
+}

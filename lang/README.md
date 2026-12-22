@@ -52,7 +52,7 @@ To add a language, copy `en_us.toml`, name the copy after the lowercase client l
 
 ## Apply changes
 
-1. Save the edited files. Run `/calcite plugin reload veinminer` with server management permission.
+1. Save the edited files. Run `/plugin reload veinminer` with server management permission.
 2. Wait for `Language scan complete` in the server log. Check for warnings naming a rejected file or key.
 3. Reopen `/vm` and try `/vm help`. Check `/vm admin help` with an admin account.
 

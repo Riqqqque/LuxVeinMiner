@@ -1,4 +1,5 @@
 """Extra cases for the disposable project fixture. Run after the base suite."""
+from collections import Counter
 from pathlib import Path
 import runpy
 import re
@@ -14,7 +15,7 @@ def reload_config(c, text, cap):
     config.write_text(text, encoding="utf-8")
     log = root / "build/live.log"
     offset = log.stat().st_size
-    c.cmd("calcite plugin reload veinminer")
+    c.cmd("plugin reload veinminer")
     # An unchanged cap cannot establish that the new module actually loaded.
     def completed():
         with log.open("rb") as stream:
@@ -93,7 +94,12 @@ def extra(c):
              extra=['unless entity @e[type=item,distance=..8,nbt={Item:{id:"minecraft:diamond"}}]'])
     c.fixture(ore="ancient_debris")
     c.dig()
-    c.result("debris default", 1, ore="ancient_debris")
+    c.result("debris on by default", 3, ore="ancient_debris")
+    c.cmd("vm admin ancient_debris off")
+    c.fixture(ore="ancient_debris")
+    c.dig()
+    c.result("debris turned off", 1, ore="ancient_debris")
+    c.cmd("vm admin ancient_debris on")
     c.fixture()
     c.cmd("fill 7 100 8 10 103 8 diamond_ore", "fill 7 100 9 10 103 9 diamond_ore")
     c.cmd("vm limit 16")
@@ -135,13 +141,23 @@ def extra(c):
     original = config.read_text(encoding="utf-8")
     try:
         check_access_change(c)
-        custom = 'max_blocks = 5\nworlds = ["minecraft:overworld"]\nancient_debris = true\n'
+        reload_config(c, "max_blocks = 1000\nextended_max = 2000\nradius = 16\n", 1000)
+        reload_config(c, "max_blocks = 2001\n", 1000)
+        reload_config(c, "radius = 17\n", 1000)
+        reload_config(c, "ticket_size = 0\n", 1000)
+        reload_config(c, "ticket_size = 33\n", 1000)
+        c.messages.clear()
+        c.cmd("vm admin status")
+        limits = "Player Block Cap: 1000 | Extended Cap: 2000 | Search Radius: 16"
+        c.wait(2, lambda: any(limits in msg for msg in c.chat), "retained limits after invalid reloads")
+        print("PASS large file caps and atomic rejection of out-of-range limits")
+        custom = 'max_blocks = 5\nworlds = ["minecraft:overworld"]\n'
         reload_config(c, custom, 5)
         reload_config(c, "max_blocks = 0\n", 5)
         reload_config(c, 'families = ["minecraft:no_such_block"]\n', 5)
         c.fixture(ore="ancient_debris")
         c.dig()
-        c.result("opt-in debris retained after invalid reloads", 3, ore="ancient_debris")
+        c.result("debris stays on after invalid reloads", 3, ore="ancient_debris")
         reload_config(c, 'worlds = ["minecraft:the_nether"]\n', 32)
         c.fixture()
         c.dig()
@@ -181,27 +197,33 @@ def extra(c):
 def audit(path):
     ops = set()
     last = {}
-    extra_count = 0
+    extras_per_tick = Counter()
     groups = {}
+    positions = {}
     data = path.read_text(errors="replace")
     assert "Plugin Host/ERROR" not in data and "failed in" not in data
     for tick, op, origin, secondary, x, y, z in re.findall(
             r"\[veinguard\] harvest (\d+) (\d+) (\d+) (\w+) (-?\d+) (-?\d+) (-?\d+)", data):
         assert op not in ops
         ops.add(op)
+        cells = positions.setdefault(origin, set())
+        assert (x, y, z) not in cells, (origin, x, y, z)
+        cells.add((x, y, z))
         if secondary == "true":
             assert op != origin and origin in last and int(tick) >= last[origin]
-            extra_count += 1
+            extras_per_tick[int(tick)] += 1
         else:
             assert origin == op
         last[origin] = int(tick)
         groups.setdefault(origin, []).append(int(tick))
-    assert extra_count > 0
+    assert extras_per_tick and max(extras_per_tick.values()) <= 32, extras_per_tick
     if path.name == "live.log":
-        assert any([tick - t[0] for tick in t] == list(range(16)) for t in groups.values()), groups
+        fast = next(t for t in groups.values() if len(t) == 16)
+        assert fast[0] < fast[1] and fast[-1] - fast[0] < 15, fast
+        assert len(set(fast[1:])) < 15, fast
         assert any(len(t)==10 and all(b-a>=20 for a,b in zip(t,t[1:])) for t in groups.values()), groups
-        print("PASS 15 extras in 15 ticks, Normal spacing at least 20 ticks")
-    print(f"PASS {len(ops)} unique harvest IDs, {extra_count} linked secondary breaks and tick pacing")
+        print(f"PASS 15 extras in {fast[-1] - fast[0]} ticks, Normal spacing at least 20 ticks")
+    print(f"PASS {len(ops)} unique harvest IDs, {sum(extras_per_tick.values())} linked secondary breaks and tick pacing")
 
 
 if __name__ == "__main__":

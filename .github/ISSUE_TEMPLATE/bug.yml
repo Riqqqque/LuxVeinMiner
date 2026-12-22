@@ -10,7 +10,7 @@ body:
     attributes:
       label: Versions
       description: Include Lux VeinMiner, Calcite build or commit, and Minecraft version.
-      placeholder: "0.7.1, acc7ed48, Java 26.4.1"
+      placeholder: "0.8.0, nightly-2026-12-22, Java 26.4.1"
     validations:
       required: true
   - type: dropdown

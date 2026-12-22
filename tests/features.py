@@ -15,6 +15,15 @@ ui = runpy.run_path(str(tests / "chest.py"))
 es = tomllib.loads((tests.parent / "lang/es_es.toml").read_text("utf8"))
 
 
+def paced(c, *commands):
+    # Calcite gives one player a quarter of the plugin tick budget per tick.
+    # Commands past it fail, so send setup the way a player would.
+    for command in commands:
+        c.cmd(command)
+        c.wait(.06)
+    c.verify("")
+
+
 @contextmanager
 def screen(c, command, header):
     menu = ui["_Screen"](c)
@@ -47,10 +56,9 @@ def sounds(c):
 
     c.handle = listen
     try:
-        c.cmd("vm admin volume 40", "vm volume 50", "vm admin pitch 85",
+        paced(c, "vm admin volume 40", "vm volume 50", "vm admin pitch 85",
               "vm admin warning_tone minecraft:block.note_block.harp",
               "vm admin finish_tone minecraft:block.note_block.bell")
-        c.verify("")
         with screen(c, "vm options", "Preferences") as menu:
             assert menu.check(10, "Auto Preview - OFF") == [
                 "", "• Sneak and swing to mark exposed blocks.", "• Use /vm preview to preview once.",
@@ -68,15 +76,14 @@ def sounds(c):
         print("PASS two custom tones, pitch, combined personal/server volume and mute")
     finally:
         c.handle = forward
-        c.cmd("vm admin volume 65", "vm volume 100", "vm admin pitch 130", "vm sounds on",
+        paced(c, "vm admin volume 65", "vm volume 100", "vm admin pitch 130", "vm sounds on",
               "vm admin warning_tone minecraft:block.note_block.pling",
               "vm admin finish_tone minecraft:entity.experience_orb.pickup")
-        c.verify("")
 
 
 def check(c):
     c.setup()
-    c.cmd("vm admin languages on", "vm language auto", "vm admin statistics on",
+    paced(c, "vm admin languages on", "vm language auto", "vm admin statistics on",
           "vm admin presets on", "vm admin completion on", "vm admin reset",
           "vm reset", "vm stats on", "vm mode always", "attribute @s minecraft:block_break_speed base set 1024")
     c.verify("")

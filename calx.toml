@@ -1,6 +1,6 @@
 [package]
 name = "veinminer"
-version = "0.7.1"
+version = "0.8.0"
 allow_unsafe_modules = ["calcite.abi"]
 
 [dependencies]

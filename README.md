@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="art/cover.png" width="760" alt="VeinMiner above an ore cart, with a silver pickaxe striking a turquoise vein beside a lantern-lit lake.">
+  <img src="art/cover.png" width="760" alt="Lux VeinMiner. A miner in a lantern-lit tunnel strikes ore and the connected vein lights up gold.">
 </p>
 
 # Lux VeinMiner
 
 Sneak and break one diamond ore. VeinMiner follows the diamonds into deepslate, leaves the gold alone and saves the last use of your pickaxe. Release Sneak after the first block, or switch to **Always** for a long mining trip.
 
-**Minecraft Java 26.4.1** · **Calcite API 1.5** · **Version 0.7.1** · **Server-side only**
+**Minecraft Java 26.4.1** · **Calcite API 1.6** · **Version 0.8.0** · **Server-side only**
 
 [Install](#install) · [Player guide](docs/players.md) · [Server settings](docs/server.md) · [Languages](lang/README.md) · [Report a bug](https://github.com/Riqqqque/LuxVeinMiner/issues/new/choose)
 
@@ -25,26 +25,30 @@ Sneak and break one diamond ore. VeinMiner follows the diamonds into deepslate, 
 | Cancel only the current vein | `/vm stop` |
 | Follow your Minecraft language again | `/vm language auto` |
 
-The default limit is **32 blocks including the first**. In 0.7.1, matching blocks must share a face. Calcite checks your current reach on each break. Stay close while the vein clears. Instant requests one extra block at a time as confirmations arrive. Normal adds a configurable delay.
+The default limit is **32 blocks including the first**. Pickaxes follow matching blocks through faces, edges and corners. Other tools follow shared faces. With the grants below, you can walk away after the first break and let the vein finish within 16 blocks of where it started.
+
+**Instant** queues groups of blocks for later ticks. **Normal** spaces individual breaks apart. The server shares its mining budget across players, so even a 32-block vein can take several ticks.
 
 ## Install
 
-This source tree targets [Calcite acc7ed48](https://github.com/ellipog/calcite/commit/acc7ed480ae6ff7799f16458ad22f9a99a6490c3) and protocol 779. Players can join with a standard Java client.
+Lux VeinMiner is on the [Calcite plugin store](https://calcitemc.com/plugins/veinminer). Players can join with a standard Java client.
 
-1. [Build the plugin](CONTRIBUTING.md#build-the-plugin) to produce `dist/veinminer.calcite`. Stop Calcite and back up the world and plugin data.
-2. Copy `veinminer.calcite` to the server’s `plugins/` directory.
-3. Merge this entry into `plugins/capabilities.toml`. Keep grants for other plugins intact.
+1. Run `/plugin install veinminer` from the console or as an owner.
+2. Merge this entry into `plugins/capabilities.toml`. Keep grants for other plugins intact.
 
    ```toml
    [plugins.veinminer]
-   grant = ["mine_as_player", "protect_mining", "world_write"]
+   grant = ["mine_as_player", "mine_from_origin", "protect_mining", "world_write"]
+   tick-budget-ms = 25
    ```
 
-4. Start Calcite and look for `Lux VeinMiner ready`. Check `/vm status` in game. Operators can open `/vm admin`.
+3. Restart Calcite and look for `Lux VeinMiner ready`. Check `/vm status` in game. Operators can open `/vm admin`.
+
+To install your own build, [build the plugin](CONTRIBUTING.md#build-the-plugin) and copy `dist/veinminer.calcite` to `plugins/` while the server is stopped. This source targets [Calcite f2745aea](https://github.com/ellipog/calcite/commit/f2745aea894762857d184b3581dc98bcad87c323), protocol 779, and is tested on [nightly-2026-12-22](https://github.com/ellipog/calcite/releases/tag/nightly-2026-12-22). Back up your world and plugin data before an upgrade.
 
 ## For server owners
 
-Choose eligible blocks, tools and materials, set separate caps for regular and extended access, or require the optional enchantment. XP drops as orbs by default. **Instant XP** applies Mending before awarding the remainder. Calcite handles the actual breaks, drops, protection checks and tool wear.
+Choose eligible blocks, tools and materials, set [separate block caps](docs/server.md#limits-and-break-speed) for regular and extended access, or require the optional enchantment. XP drops as orbs by default. **Instant XP** applies Mending before awarding the remainder. Calcite handles the actual breaks, drops, protection checks and tool wear.
 
 - [Installation, permissions and backups](docs/server.md)
 - [Configuration defaults and reload behavior](docs/server.md#configuration-and-reloads)

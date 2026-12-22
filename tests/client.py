@@ -276,8 +276,8 @@ def exercise(c, veto, race, check_saved, interruptions):
           "setblock 10 100 9 diamond_ore")
     c.verify("if block 8 100 8 deepslate_diamond_ore if block 10 100 9 diamond_ore")
     c.dig()
-    c.result("sneak, mixed family, no diagonal or gold", 3,
-             extra=["if block 8 100 9 gold_ore if block 10 100 9 diamond_ore",
+    c.result("sneak, mixed family and diagonal, gold untouched", 4,
+             extra=["if block 8 100 9 gold_ore if block 10 100 9 air",
                     'if entity @e[type=item,distance=..8,nbt={Item:{id:"minecraft:diamond"}}]'])
     c.cmd("vm mode off")
     c.fixture()
@@ -319,13 +319,18 @@ def exercise(c, veto, race, check_saved, interruptions):
         c.verify("if block 10 100 8 diamond_ore if block 11 100 8 diamond_ore")
         c.messages.clear()
         c.dig((9, 100, 8))
-        c.result("protected node stops chain and sibling", 1, origin=9, extra=["if block 9 101 8 diamond_ore"])
-        assert any("Blocks Mined: 1 | Break Denied" in line for line in c.chat), c.chat
+        c.wait(2, lambda: "VeinMiner | Blocks Mined: 2 | Break Denied" in c.chat, "vetoed branch")
+        c.verify("if block 9 100 8 air if block 9 101 8 air "
+                 "if block 10 100 8 diamond_ore if block 11 100 8 diamond_ore",
+                 "if items entity @s weapon.mainhand diamond_pickaxe[minecraft:damage=2]")
+        print("PASS protected parent blocks its descendant while the independent sibling mines", flush=True)
     if race:
         race_clients(c)
     rewards(c)
     chunk_edge(c)
-    runpy.run_path(str(Path(__file__).with_name("chest.py")))["check_chests"](c)
+    chest = runpy.run_path(str(Path(__file__).with_name("chest.py")))
+    chest["check_chests"](c)
+    chest["check_named_commands"](c)
     c.cmd("vm mode always", "vm limit 2")
     c.verify("")
 
@@ -412,6 +417,8 @@ def race_clients(c):
               "item replace entity VeinPeer weapon.mainhand with minecraft:diamond_pickaxe")
         peer.wait(4, lambda: peer.loc == (9.5, 100.0, 5.5), "peer teleport")
         runpy.run_path(str(Path(__file__).with_name("chest.py")))["check_regular"](c, peer)
+        # Keep the second root available until both clients have swung.
+        c.cmd("vm admin instant off", "vm admin interval 8")
         peer.sneak(True)
         c.fixture()
         c.dig()
@@ -430,7 +437,7 @@ def race_clients(c):
               'execute as @e[type=item,distance=..8,nbt={Item:{id:"minecraft:diamond"}}] store result score @s vmfixture run data get entity @s Item.count',
               'execute as @e[type=item,distance=..8,nbt={Item:{id:"minecraft:diamond"}}] run scoreboard players operation total vmfixture += @s vmfixture')
         c.verify("if score total vmfixture matches 3")
-        c.cmd("scoreboard objectives remove vmfixture")
+        c.cmd("scoreboard objectives remove vmfixture", "vm admin reset")
         print("PASS two players, three blocks, three diamonds", flush=True)
 
 

@@ -4,9 +4,13 @@
 
 ## Your first vein
 
-Sneak as you break the first block with a suitable tool. Once it breaks, you can release Shift. Blocks of the same family join the vein only across shared faces. Sneak is the default. Always activates without crouching. Off stops chaining.
+Sneak and break an ore with a suitable pickaxe. Matching ore can touch on a face, an edge or just a corner. A diamond ore can lead to deepslate diamond ore, but a gold block in between cannot connect them. Axes, shovels, hoes and swords need a shared face between blocks.
 
-Instant mode requests the first neighbor immediately, then requests one block per tick as confirmations arrive. Large veins take several ticks. Normal mode requests one extra block per interval. Switching tools or using `/vm stop` interrupts the vein. Enable **Hold Sneak** in `/vm admin` to stop when the player releases Shift in Sneak mode. A request already in flight may finish. Stop leaves your activation mode unchanged.
+**Sneak** is the default. Release Shift after the first break unless the server requires **Hold Sneak**. Choose **Always** to start without crouching or **OFF** to stop starting veins.
+
+You can walk away if the server allows mining from the original block. Each extra block must still fall within the configured radius of that first block, up to 16 blocks. Keep the same tool selected. Teleporting interrupts the vein.
+
+**Instant** sends groups of blocks to Calcite, which processes them on later ticks. **Normal** requests one block per interval. Use `/vm stop` to interrupt this vein while keeping your current mode. Blocks already broken stay mined.
 
 The first block counts toward the default of 32. Existing server caps and personal limits stay in effect until edited. Tool reserve defaults to one durability point. Swords can cost two points per block, so a reserve of one can stop a sword with two left. At the threshold you get a hotbar warning and a chime. The reserve protects the held tool from manual survival mining too, even on stone or with mode Off. Repair the tool, switch tools or explicitly set reserve to zero if the server allows it. Footing protection covers the supporting block, with no guarantee against gravel or flowing lava.
 
@@ -24,7 +28,7 @@ The first block counts toward the default of 32. Existing server caps and person
 | `/vm sounds on\|off`, `/vm volume 50` | Mute plugin sounds or choose a personal volume from 0 to 100 percent. |
 | `/vm mode sneak\|always\|off` | Choose when to activate. |
 | `/vm toggle` | Switch between off and the last active mode. |
-| `/vm limit 8` | Set an inclusive limit from 2 through your server cap. |
+| `/vm limit 8` | Choose 2 through your server cap. The first block counts. |
 | `/vm reserve 3` | Keep 0, 1, 3 or 5 durability points. Zero disables your reserve. |
 | `/vm footing on\|off` | Protect blocks directly under your feet. |
 | `/vm feedback on\|off` | Show or hide the action-bar summary. |
@@ -74,4 +78,15 @@ Settings persist per player. Changing a setting interrupts a chain. A personal l
 
 ## When mining stops
 
-A direct successful survival harvest starts a chain. The plugin searches loaded, local neighbors and requests one extra break at a time through `try_break_as_player`. Calcite handles reach, harvest eligibility, protection, tool wear, loot, XP and enchantments. Extra blocks count only after a matching successful receipt. Calcite checks current reach on every block. VeinMiner skips an out-of-reach block and continues along other reachable branches. It never uses a skipped block to connect to more ore. Walking away can still leave ore behind. Break Denied means Calcite refused a break, which can include a protection rule or a failed check. No Confirmation means a result did not arrive in time. Check the stop reason above your hotbar. There is no retry, drop synthesis, item auto-pickup or hidden ore overlay. Chains expire at 200 ticks, so long intervals can reduce the number mined.
+Check the message above your hotbar and compare `/vm status` with `/vm stats last`. The limit is the most you can mine in one vein. A smaller harvest can have several causes.
+
+| What you see | What to check |
+| --- | --- |
+| Limit Reached | Your personal limit and the server cap both count the first block. Raising the server cap leaves your saved limit in place. |
+| Out of Reach | Stay near the vein on servers that use ordinary reach. The server owner can [enable mining from the first block](server.md#installation). |
+| Tool Protected | Repair or replace your tool. A server minimum can still apply with your own reserve set to zero. |
+| Break Denied | A protection rule or a failed server check can block a target. The vein can still follow another branch. |
+| Expired | Calcite allows 200 ticks from the first break. Long delays, large veins and other players mining at the same time can use up that window. |
+| No Confirmation | VeinMiner could not verify the result. It stops to avoid requesting the same break twice. |
+
+Only matching, loaded blocks can join a vein. A denied or changed block cannot carry the chain to blocks behind it. Calcite handles drops, protection, tool wear, XP and enchantments. Items still drop where the blocks broke, even if you walked away.

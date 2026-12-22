@@ -1,14 +1,14 @@
-import calcite.{STATUS_STALE_HANDLE, Task, FEATURE_SERVICES, AbiError, BlockBox, Entity, EntitySnapshot, GAME_MODE_SURVIVAL, DATA_OWNER_PLAYER, REGISTRY_PARTICLE_TYPE, HAND_MAIN, REGISTRY_SOUND_EVENT, Vec3, BlockPos, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Player, REGISTRY_DATA_COMPONENT_TYPE, RegionCtx, Inventory, REGISTRY_MENU, REGISTRY_ITEM, REGISTRY_ENCHANTMENT, World}
+import calcite.{STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, Task, FEATURE_SERVICES, AbiError, BlockBox, Entity, EntitySnapshot, GAME_MODE_SURVIVAL, DATA_OWNER_PLAYER, REGISTRY_PARTICLE_TYPE, HAND_MAIN, REGISTRY_SOUND_EVENT, Vec3, BlockPos, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Player, REGISTRY_DATA_COMPONENT_TYPE, RegionCtx, Inventory, REGISTRY_MENU, REGISTRY_ITEM, REGISTRY_ENCHANTMENT, World}
 import calcite.attrs.{io, service_fn, Access, Owner, Priority, config, nbt, on, on_reload, permission, plugin, save, session, task}
 import calcite.kit
-import bundled.{english, template}
+import bundled.{english, shipped, template}
 import std.toml.{Toml}
-import calcite.kit.{FileOp, IoResult, toml_int_at, toml_str_at, toml_strs_at, toml_bool_at, Configured, Event, Nbt, CommandInput, Part, arg_spec, arg_text, command_spec, is_command, reply, suggest, TaskOn, Text, config_table, from_bytes, tell, to_bytes}
+import calcite.kit.{BreakBatch, BreakTarget, queue_breaks, poll_breaks, FileOp, IoResult, toml_int_at, toml_str_at, toml_strs_at, toml_bool_at, Configured, Event, Nbt, CommandInput, Part, arg_spec, arg_text, command_spec, is_command, reply, suggest, TaskOn, Text, config_table, from_bytes, tell, to_bytes}
 import std.nbt.{Tag}
 import std.math.{sin, cos}
 import tool_blocks.{accepts_tool}
 
-@plugin(id: "veinminer", name: "Lux VeinMiner", version: "0.7.1")
+@plugin(id: "veinminer", name: "Lux VeinMiner", version: "0.8.0")
 pub struct LuxVeinMiner {
     config: Config
     features: Features
@@ -37,7 +37,6 @@ pub struct LuxVeinMiner {
     started: Started
     reloaded: Reloaded
     mined: Mined
-    result: ResultReady
     step: Advance
     vm: Vm
     clicked: Clicked
@@ -46,7 +45,20 @@ pub struct LuxVeinMiner {
     notice: ReserveNotice
     quit: Quit
     adopted: Adopted
+    joined: Joined
+    moved: Moved
+    known: KnownWorlds
+    gear: GearScan
+    check_gear: CheckGear
+    refresh_gear: RefreshGear
+    pack_up: PackUp
+    slot_changed: SlotChanged
+    picked_up: PickedUp
 }
+
+// Inclusive of the direct harvest. Transport ticket sizes are independent.
+const MAX_TOTAL_BLOCKS: i32 = 2000
+const MAX_SEARCH_RADIUS: i32 = 16
 
 // Keep these separate from the established saved records and gameplay file.
 @save(per: Owner.Player)
@@ -116,8 +128,8 @@ fn profile(table: LinkedMap<String, Toml>, name: String, defaults: Preset) -> Pr
         if not [String("max_blocks"), "extended_max", "instant", "interval", "hunger", "hunger_cost", "reserve", "instant_xp"].contains(key) { fail "Unknown {name} key {key}" }
     }
     var v = defaults
-    v.cap = try int_option(m, "max_blocks", 2, 64, v.cap)
-    v.extended = try int_option(m, "extended_max", 2, 64, v.extended)
+    v.cap = try int_option(m, "max_blocks", 2, MAX_TOTAL_BLOCKS, v.cap)
+    v.extended = try int_option(m, "extended_max", 2, MAX_TOTAL_BLOCKS, v.extended)
     v.instant = (try toml_bool_at(m, "instant")) ?? v.instant
     v.interval = try int_option(m, "interval", 1, 20, v.interval)
     v.hunger = (try toml_bool_at(m, "hunger")) ?? v.hunger
@@ -238,6 +250,20 @@ fn damage_sample(ctx: RegionCtx, stack: List<u8>) -> i32 ! AbiError {
     return damage
 }
 
+// The damage patch and ID come from one immutable inventory snapshot.
+// Absent overrides still need the item definition's effective default.
+fn read_wear(ctx: RegionCtx, stack: List<u8>) -> (String, i32)? ! AbiError {
+    let ok(Tag.Compound(item)) = from_bytes(stack) else return none
+    let Tag.String(id) = item.find("id") else return none
+    if tool_kind(id) < 0 { return none }
+    if let Tag.Compound(parts) = item.find("components") {
+        if let Tag.Int(n) = parts.find("minecraft:damage") {
+            if n >= 0 { return some((id.copy(), n)) }
+        }
+    }
+    return some((id.copy(), try damage_sample(ctx, stack)))
+}
+
 // A read-only break check can't write snapshots. Use the ordinary break event
 // and discard late callbacks, changed tools and stale positions.
 @on("block_break", priority: Priority.Observe)
@@ -246,15 +272,12 @@ pub fn capture_wear(ctx: RegionCtx, e: Event) ! AbiError {
     let p = e.player("player") else return
     let pos = e.get<BlockPos>("pos") else return
     let state = e.get<u32>("state") else return
-    if not (try Features.of(ctx)).statistics or not (try Extras.of(ctx, p)).tracking { return }
     let world = (try ctx.player_location(p)).world
     let ok(current) = ctx.block_get(World { raw: world }, pos) else return
     if current != state { return }
     let ok(slot) = ctx.player_selected_slot(p) else return
     let ok(stack) = ctx.inventory_get(try ctx.player_inventory(p), slot) else return
-    let id = held_id(stack) else return
-    if tool_kind(id) < 0 { return }
-    let ok(damage) = damage_sample(ctx, stack) else return
+    let ok(some((id, damage))) = read_wear(ctx, stack) else return
     let before = BeforeWear { tick: try ctx.server_tick(), world: world, slot: slot, x: pos.x, y: pos.y, z: pos.z,
         state: state, item: id.copy(), damage: damage }
     if let err(_) = before.put(ctx, p) { return }
@@ -266,22 +289,20 @@ fn measured_wear(ctx: RegionCtx, p: Player, pos: BlockPos, state: u32, world: u6
         before.x != pos.x or before.y != pos.y or before.z != pos.z or before.damage < 0 { return -1 }
     if (try ctx.player_selected_slot(p)) != before.slot { return -1 }
     let stack = try ctx.inventory_get(try ctx.player_inventory(p), before.slot)
-    let id = held_id(stack) else return -1
+    let (id, after) = try read_wear(ctx, stack) else return -1
     if id != before.item { return -1 }
-    let after = try damage_sample(ctx, stack)
     if after < before.damage { return -1 }
     return after - before.damage
 }
 
-// A regional harvest provides XP before Mending. Only commit the measurement
-// after receiving the matching successful global receipt, including its op.
-fn sample_extra(ctx: RegionCtx, p: Player, e: Event, op: i64, c: Chain, index: usize) ! AbiError {
-    let target = c.queue[usize.wrap(c.count) + index]
+// Match the pre-Mending reading to its exact operation after polling.
+// Keep samples separate per player. A late or overwritten reading is unknown.
+fn sample_extra(ctx: RegionCtx, p: Player, e: Event, op: i64, origin: i64, world: u64, pos: BlockPos, state: u32) ! AbiError {
     let xp = (e.get<i32>("xp") ?? 0).max(0)
-    let damage = try measured_wear(ctx, p, target.pos, target.state, c.world)
+    let damage = try measured_wear(ctx, p, pos, state, world)
     var fields = LinkedMap<String, Tag>()
-    fields.insert("sample", Tag.LongArray([op, c.origin, i64(xp), i64(damage)]))
-    try ctx.data_write(DATA_OWNER_PLAYER, p.raw, LIFETIME_SESSION, "metric_{index}", to_bytes(Tag.Compound(fields)))
+    fields.insert("sample", Tag.LongArray([op, origin, i64(xp), i64(damage)]))
+    try ctx.data_write(DATA_OWNER_PLAYER, p.raw, LIFETIME_SESSION, "metric_{op % 256}", to_bytes(Tag.Compound(fields)))
 }
 
 fn add_batch(t: mut Totals, first: bool, total: i32, blocks: i32, xp: i64, wear: i64, missing: i64) {
@@ -293,7 +314,8 @@ fn add_batch(t: mut Totals, first: bool, total: i32, blocks: i32, xp: i64, wear:
     t.missing += missing
 }
 
-fn record_batch(ctx: RegionCtx, p: Player, c: Chain, count: i32) ! AbiError {
+fn record_batch(ctx: RegionCtx, p: Player, c: Chain, ops: List<i64>) ! AbiError {
+    let count = i32.wrap(ops.len())
     if not c.track or count == 0 or not (try Features.of(ctx)).statistics or not (try Extras.of(ctx, p)).tracking { return }
     let first = c.count == 1
     var recent = try RecentStats.of(ctx, p)
@@ -302,11 +324,8 @@ fn record_batch(ctx: RegionCtx, p: Player, c: Chain, count: i32) ! AbiError {
     var xp = if first { i64(c.root_xp) } else { 0i64 }
     var wear = if first { i64(c.root_damage.max(0)) } else { 0i64 }
     var missing: i64 = if first and c.root_damage < 0 { 1 } else { 0 }
-    for i in 0..usize.wrap(count) {
-        let receipt_data = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, mailbox(c.pending[i]))
-        let Tag.Compound(fields) = try from_bytes(receipt_data) else { missing += 1; continue }
-        let Tag.Long(op) = fields.find("op") else { missing += 1; continue }
-        let raw = try ctx.data_read(DATA_OWNER_PLAYER, p.raw, LIFETIME_SESSION, "metric_{i}")
+    for op in ops {
+        let raw = try ctx.data_read(DATA_OWNER_PLAYER, p.raw, LIFETIME_SESSION, "metric_{op % 256}")
         let ok(Tag.Compound(sample)) = from_bytes(raw) else { missing += 1; continue }
         let Tag.LongArray(values) = sample.find("sample") else { missing += 1; continue }
         if values.len() != 4 or values[0] != op or values[1] != c.origin { missing += 1; continue }
@@ -457,17 +476,10 @@ fn preview_mark(ctx: RegionCtx, p: Player, limit: i32, particle: String) -> i32 
     while current < visible.len() and visible.len() < usize.wrap(cap) {
         let here = visible[current].pos
         current += 1
-        for face in 0..6 {
+        let directions = if kind == 0 { 26 } else { 6 }
+        for face in 0..directions {
             if visible.len() >= usize.wrap(cap) { break }
-            var next = here
-            match face {
-                0 => next.x += 1,
-                1 => next.x -= 1,
-                2 => next.y += 1,
-                3 => next.y -= 1,
-                4 => next.z += 1,
-                _ => next.z -= 1,
-            }
+            let next = neighbor(here, face)
             let x = next.x - root.x
             let y = next.y - root.y
             let z = next.z - root.z
@@ -547,11 +559,19 @@ pub struct LanguageFiles {
 struct Language {
     name: String
     entries: LinkedMap<String, Tag>
+    /// The locale to read from the build when its file is unedited, else empty.
+    builtin: String = ""
 }
 
 impl Language {
+    pub fn custom(self, key: String) -> String {
+        if let Tag.String(v) = self.entries.find(key) { return v.copy() }
+        return if self.builtin.is_empty() { String() } else { shipped(self.builtin, key) }
+    }
+
     pub fn t(self, key: String) -> String {
-        let value = if let Tag.String(v) = self.entries.find(key) { v.copy() } else { english(key) }
+        let text = self.custom(key)
+        let value = if text.is_empty() { english(key) } else { text }
         return if value.contains("%name%") { value.replace("%name%", self.name) } else { value }
     }
 }
@@ -577,7 +597,8 @@ fn language(ctx: RegionCtx, p: Player) -> Language ! AbiError {
     for candidate in [code.copy(), settings.fallback.copy(), String("en_us")] {
         if let ok(raw) = ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "lang_{candidate}") {
             if let ok(Tag.Compound(m)) = from_bytes(raw) {
-                return Language { name: settings.name.copy(), entries: m.copy() }
+                let builtin = if let _ = m.find("@shipped") { candidate.copy() } else { String() }
+                return Language { name: settings.name.copy(), entries: m.copy(), builtin: builtin }
             }
         }
     }
@@ -670,6 +691,13 @@ pub fn language_read(ctx: GlobalCtx, r: IoResult) ! AbiError {
             ok(next) => state = next.copy(),
             err(reason) => { try ctx.log(LOG_LEVEL_WARN, "Keeping previous language settings. {reason}") },
         }
+    } else if raw == template(code) {
+        // Parsing every shipped file took most of the scan, and a pause during it can fault the plugin.
+        let name = shipped(code, "language_name")
+        state.names[usize.wrap(state.index)] = if name.is_empty() { english("language_name") } else { name }
+        var mark = LinkedMap<String, Tag>()
+        mark.insert(String("@shipped"), Tag.String(String("1")))
+        try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "lang_{code}", to_bytes(Tag.Compound(mark)))
     } else {
         match locale_entries(raw) {
             ok(entries) => {
@@ -721,7 +749,7 @@ pub struct Config {
     /// Charge one extra food point per hunger_cost successful automatic breaks.
     pub hunger: bool = false
     pub hunger_cost: i32 = 4
-    /// Require the optional veinminer:vein_miner enchantment.
+    /// Require the veinminer:vein_miner enchantment. Off hides it on items until this is on again.
     pub enchant: bool = false
     /// Minimum protected tool durability points for everyone. Zero respects player choice.
     pub reserve: i32 = 0
@@ -731,14 +759,19 @@ pub struct Config {
     pub footing: bool = false
     /// Exact family strings temporarily disabled without deleting their entries.
     pub disabled: List<String> = []
-    /// Inclusive limit, from 2 to 64. Players can choose a lower personal limit.
+    /// Total blocks per vein, including the first harvest (2 to 2000).
+    /// Players choose their own limit up to this cap. The default is 32.
     pub max_blocks: i32 = 32
-    /// Inclusive cap for players with veinminer.extended.
+    /// Separate total for players with veinminer.extended (2 to 2000).
     pub extended_max: i32 = 32
     /// Minimum interval between extra break requests, in ticks (1 to 20).
     pub interval: i32 = 2
-    /// Maximum Euclidean distance from the origin (1 to 6). Server reach still applies.
-    pub radius: i32 = 6
+    /// Safety limit per Instant ticket (1 to 32). Tune only alongside the
+    /// plugin tick budget. Normal mode always queues one target.
+    pub ticket_size: i32 = 8
+    /// Maximum distance from the first harvest (1 to 16). Mining beyond
+    /// player reach also requires an explicit mine_from_origin grant.
+    pub radius: i32 = 16
     /// World names. Use * alone for all worlds.
     pub worlds: List<String> = ["*"]
     /// Each string is one family of comma-separated block IDs. Use exact namespaced IDs.
@@ -804,8 +837,8 @@ pub struct Config {
         "minecraft:melon",
         "minecraft:pumpkin",
     ]
-    /// Permit minecraft:ancient_debris as a separate family.
-    pub ancient_debris: bool = false
+    /// Mine minecraft:ancient_debris as its own family. On by default.
+    pub ancient_debris: bool = true
 }
 
 @save(per: Owner.Global)
@@ -823,7 +856,7 @@ pub struct Rules {
     /// Charge one extra food point per hunger_cost successful automatic breaks.
     pub hunger: bool = false
     pub hunger_cost: i32 = 4
-    /// Require the optional veinminer:vein_miner enchantment.
+    /// Require the veinminer:vein_miner enchantment. Off hides it on items until this is on again.
     pub enchant: bool = false
     /// Minimum protected tool durability points for everyone. Zero respects player choice.
     pub reserve: i32 = 0
@@ -833,13 +866,14 @@ pub struct Rules {
     pub footing: bool = false
     /// Exact family strings temporarily disabled without deleting their entries.
     pub disabled: List<String> = []
-    pub ancient_debris: bool = false
+    pub ancient_debris: bool = true
     pub base: String = ""
     pub revision: i64 = 0
     pub cap: i32 = 0
     pub extended: i32 = 0
     pub interval: i32 = 2
-    pub radius: i32 = 6
+    pub ticket_size: i32 = 8
+    pub radius: i32 = 16
     pub worlds: List<String> = []
     pub families: List<String> = []
 }
@@ -856,15 +890,17 @@ pub struct MiningPolicy {
     pub instant_xp: bool = false
     pub sound: bool = true
     pub feedback: bool = true
+    pub enchant: bool = false
 }
 
 fn mining_policy(r: Rules) -> MiningPolicy {
     return MiningPolicy { revision: r.revision, enabled: r.enabled and r.cap >= 2,
         reserve: r.reserve, footing: r.footing, hold_sneak: r.hold_sneak,
-        instant_xp: r.instant_xp, sound: r.sound, feedback: r.feedback }
+        instant_xp: r.instant_xp, sound: r.sound, feedback: r.feedback, enchant: r.enchant }
 }
 
 fn save_rules(ctx: RegionCtx, r: Rules) ! AbiError {
+    if (try MiningPolicy.of(ctx)).enchant != r.enchant { _ = try RefreshGear.after(ctx, TaskOn.Global, 1, 0, []) }
     try r.put(ctx)
     try mining_policy(r).put(ctx)
 }
@@ -889,13 +925,14 @@ pub struct Cost {
 fn parse_rules(text: String) -> Rules ! String {
     let table = try config_table(text.copy())
     for (key, _) in table {
-        if category(key) < 0 and not [String("max_blocks"), "extended_max", "interval", "radius", "worlds", "families", "ancient_debris", "enabled", "instant", "instant_xp", "hold_sneak", "hunger", "hunger_cost", "reserve", "enchant", "sound", "feedback", "footing", "disabled", "owner_uuid", "excluded_worlds"].contains(key) {
+        if category(key) < 0 and not [String("max_blocks"), "extended_max", "interval", "radius", "ticket_size", "worlds", "families", "ancient_debris", "enabled", "instant", "instant_xp", "hold_sneak", "hunger", "hunger_cost", "reserve", "enchant", "sound", "feedback", "footing", "disabled", "owner_uuid", "excluded_worlds"].contains(key) {
             fail "Unknown setting {key}"
         }
     }
     let cfg = try Config.config_from_text(text)
-    if cfg.max_blocks < 2 or cfg.max_blocks > 64 or cfg.extended_max < 2 or cfg.extended_max > 64 { fail "Block limits must be 2 to 64" }
-    if cfg.interval < 1 or cfg.interval > 20 or cfg.radius < 1 or cfg.radius > 6 { fail "Interval must be 1 to 20 ticks, radius 1 to 6" }
+    if cfg.max_blocks < 2 or cfg.max_blocks > MAX_TOTAL_BLOCKS or cfg.extended_max < 2 or cfg.extended_max > MAX_TOTAL_BLOCKS { fail "Block limits must be 2 to {MAX_TOTAL_BLOCKS}" }
+    if cfg.ticket_size < 1 or cfg.ticket_size > 32 { fail "Ticket size must be 1 to 32" }
+    if cfg.interval < 1 or cfg.interval > 20 or cfg.radius < 1 or cfg.radius > MAX_SEARCH_RADIUS { fail "Interval must be 1 to 20 ticks, radius 1 to {MAX_SEARCH_RADIUS}" }
     if cfg.worlds.is_empty() or cfg.worlds.len() > 64 or (cfg.worlds.len() > 1 and cfg.worlds.contains("*")) { fail "Invalid world list" }
     if not cfg.owner_uuid.is_empty() and cfg.owner_uuid.len() != 36 { fail "Expected a full owner UUID" }
     if cfg.excluded_worlds.len() > 64 or cfg.excluded_worlds.contains("*") { fail "Invalid excluded worlds" }
@@ -935,7 +972,7 @@ fn parse_rules(text: String) -> Rules ! String {
     let masks: List<i32> = [try material_mask(cfg.pickaxes), try material_mask(cfg.axes), try material_mask(cfg.shovels), try material_mask(cfg.hoes), try material_mask(cfg.swords)]
     return Rules { tools: masks, owner_uuid: cfg.owner_uuid.copy(), excluded_worlds: cfg.excluded_worlds.copy(), enabled: cfg.enabled, instant: cfg.instant, instant_xp: cfg.instant_xp, hold_sneak: cfg.hold_sneak, hunger: cfg.hunger, hunger_cost: cfg.hunger_cost,
         enchant: cfg.enchant, reserve: cfg.reserve, sound: cfg.sound, feedback: cfg.feedback, footing: cfg.footing,
-        ancient_debris: cfg.ancient_debris, disabled: disabled, base: text.copy(), cap: cfg.max_blocks, extended: cfg.extended_max, radius: cfg.radius, interval: cfg.interval, worlds: cfg.worlds.copy(), families: groups }
+        ancient_debris: cfg.ancient_debris, disabled: disabled, base: text.copy(), cap: cfg.max_blocks, extended: cfg.extended_max, radius: cfg.radius, ticket_size: cfg.ticket_size, interval: cfg.interval, worlds: cfg.worlds.copy(), families: groups }
 }
 
 @on("server_started")
@@ -972,9 +1009,11 @@ fn load_rules(ctx: GlobalCtx) ! AbiError {
             let previous = try Rules.of(ctx)
             var chosen = if previous.base == raw and previous.cap > 0 { previous.copy() } else { rules.copy() }
             chosen.owner_uuid = rules.owner_uuid.copy()
+            chosen.ticket_size = rules.ticket_size
             chosen.revision = previous.revision + 1
             try chosen.put(ctx)
             try mining_policy(chosen).put(ctx)
+            _ = try RefreshGear.after(ctx, TaskOn.Global, 1, 0, [])
             try ctx.log(LOG_LEVEL_INFO, "Lux VeinMiner ready. Limit {chosen.cap}, instant {chosen.instant}, interval {chosen.interval} ticks.")
         },
         err(reason) => {
@@ -1012,6 +1051,40 @@ fn allows_world(r: Rules, name: String) -> bool {
     return (r.worlds.contains("*") or r.worlds.contains(name)) and not r.excluded_worlds.contains(name)
 }
 
+// Worlds players have visited, so the menu can list custom dimensions too.
+@save(per: Owner.Global)
+pub struct KnownWorlds {
+    pub names: List<String> = []
+}
+
+const WORLD_LIMIT: usize = 72
+
+fn vanilla_worlds() -> List<String> {
+    return ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"]
+}
+
+fn known_worlds(ctx: RegionCtx, r: Rules) -> List<String> ! AbiError {
+    var names = vanilla_worlds()
+    for list in [(try KnownWorlds.of(ctx)).names.copy(), r.excluded_worlds.copy(), r.worlds.copy()] {
+        for name in list {
+            if name != "*" and not names.contains(name) and names.len() < WORLD_LIMIT { names.push(name.copy()) }
+        }
+    }
+    return names
+}
+
+fn keep_world(ctx: RegionCtx, name: String) ! AbiError {
+    if vanilla_worlds().contains(name) { return }
+    var known = try KnownWorlds.of(ctx)
+    if known.names.contains(name) or known.names.len() >= WORLD_LIMIT - 3 { return }
+    known.names.push(name.copy())
+    try known.put(ctx)
+}
+
+fn remember_world(ctx: RegionCtx, p: Player) ! AbiError {
+    try keep_world(ctx, try ctx.world_name(World { raw: (try ctx.player_location(p)).world }))
+}
+
 fn family(name: String, rules: Rules, kind: i32) -> List<String> {
     if not accepts_tool(kind, name) { return [] }
     if name == "minecraft:ancient_debris" and rules.ancient_debris { return [name.copy()] }
@@ -1033,8 +1106,8 @@ fn block_id(ctx: RegionCtx, state: u32) -> String ! AbiError {
 }
 
 fn cap_for(ctx: RegionCtx, p: Player, rules: Rules) -> i32 ! AbiError {
-    if try Extended.check(ctx, p) { return rules.extended }
-    return rules.cap
+    let cap = if try Extended.check(ctx, p) { rules.extended } else { rules.cap }
+    return cap.min(MAX_TOTAL_BLOCKS)
 }
 
 fn held_id(stack: List<u8>) -> String? {
@@ -1059,16 +1132,31 @@ fn component(ctx: RegionCtx, stack: List<u8>, id: String) -> List<u8> ! AbiError
 @on("player_break_check")
 pub fn guard_break(ctx: RegionCtx, e: Event) ! AbiError {
     let p = e.player("player") else return
-    let ok(mode) = ctx.player_game_mode(p) else return
-    if mode != GAME_MODE_SURVIVAL { return }
-    let ok(rules) = MiningPolicy.of(ctx) else return
-    let prefs = try Settings.of(ctx, p)
-    if let secondary = e.get<bool>("secondary") {
-        if secondary and not (try linked_allowed(ctx, p, e, rules, prefs)) {
-            try ctx.event_cancel(true)
+    if e.get<bool>("secondary") == some(true) {
+        let origin = e.get<i64>("origin") else return
+        let pos = e.get<BlockPos>("pos") else return
+        if let gate = try active_target(ctx, p, origin, pos) {
+            let r = try MiningPolicy.of(ctx)
+            if not r.enabled or r.revision != gate[1] or gate[2] < 0 {
+                try ctx.event_cancel(true)
+                return
+            }
+            if (gate[2] & 1) != 0 {
+                let snap = try local_player(ctx, p) else { try ctx.event_cancel(true); return }
+                if (snap.flags & 2) == 0 { try ctx.event_cancel(true); return }
+            }
+            if (gate[2] & 2) != 0 {
+                let loc = try ctx.player_location(p)
+                if underfoot(pos, loc.x, loc.y, loc.z) { try ctx.event_cancel(true) }
+            }
+            // Batch reserve is checked against the live held stack by Calcite.
             return
         }
     }
+    let ok(mode) = ctx.player_game_mode(p) else return
+    if mode != GAME_MODE_SURVIVAL { return }
+    let rules = try MiningPolicy.of(ctx)
+    let prefs = try Settings.of(ctx, p)
     if not rules.enabled { return }
     let reserve = prefs.reserve.max(rules.reserve)
     if reserve <= 0 { return }
@@ -1264,9 +1352,195 @@ fn enchanted(ctx: RegionCtx, p: Player) -> bool ! AbiError {
     let stack = try held(ctx, p)
     let ok(Tag.Compound(item)) = from_bytes(stack) else return false
     let Tag.Compound(parts) = item.find("components") else return false
-    let Tag.Compound(levels) = parts.find("minecraft:enchantments") else return false
-    let Tag.Int(level) = levels.find("veinminer:vein_miner") else return false
-    return level > 0
+    if let Tag.Compound(levels) = parts.find("minecraft:enchantments") {
+        if let Tag.Int(level) = levels.find("veinminer:vein_miner") { return level > 0 }
+    }
+    // The held item can still be waiting for its enchantment to come back.
+    let waiting = hidden_levels(parts)
+    if let _ = waiting.find("enchantments") { return true }
+    return false
+}
+
+fn hidden_levels(parts: LinkedMap<String, Tag>) -> LinkedMap<String, Tag> {
+    if let Tag.Compound(custom) = parts.find("minecraft:custom_data") {
+        if let Tag.Compound(levels) = custom.find("veinminer:hidden") { return levels.copy() }
+    }
+    return LinkedMap<String, Tag>()
+}
+
+// Hiding moves the level into the item's own custom data, so it follows the
+// item through trades, chests and restarts. Showing it moves the level back.
+// Every other enchantment and component stays as it was.
+fn swap_enchantment(item: Tag, show: bool, depth: i32 = 0) -> Tag? {
+    let Tag.Compound(fields) = item else return none
+    let Tag.Compound(source) = fields.find("components") else return none
+    var parts = source.copy()
+    var hidden = hidden_levels(parts)
+    var changed = false
+    for name in [String("enchantments"), "stored_enchantments"] {
+        let key = "minecraft:{name}"
+        var levels = LinkedMap<String, Tag>()
+        if let Tag.Compound(current) = parts.find(key) { levels = current.copy() }
+        if show {
+            let level = hidden.remove(name) else continue
+            if let _ = levels.find("veinminer:vein_miner") {} else { levels.insert("veinminer:vein_miner", level) }
+        } else {
+            let level = levels.remove("veinminer:vein_miner") else continue
+            hidden.insert(name.copy(), level)
+        }
+        if levels.is_empty() { _ = parts.remove(key) } else { parts.insert(key.copy(), Tag.Compound(levels)) }
+        changed = true
+    }
+    if changed {
+        var custom = LinkedMap<String, Tag>()
+        if let Tag.Compound(current) = parts.find("minecraft:custom_data") { custom = current.copy() }
+        if hidden.is_empty() { _ = custom.remove("veinminer:hidden") } else { custom.insert("veinminer:hidden", Tag.Compound(hidden)) }
+        if custom.is_empty() { _ = parts.remove("minecraft:custom_data") } else { parts.insert("minecraft:custom_data", Tag.Compound(custom)) }
+    }
+    if depth < 4 {
+        // Shulker boxes and bundles carry whole items of their own.
+        var next = List<Tag>()
+        var touched = false
+        if let Tag.List(entries) = parts.find("minecraft:container") {
+            for entry in entries {
+                if let Tag.Compound(cell) = entry {
+                    if let inner = cell.find("item") {
+                        if let swapped = swap_enchantment(inner, show, depth + 1) {
+                            var revised = cell.copy()
+                            revised.insert("item", swapped)
+                            next.push(Tag.Compound(revised))
+                            touched = true
+                            continue
+                        }
+                    }
+                }
+                next.push(entry.copy())
+            }
+        }
+        if touched { parts.insert("minecraft:container", Tag.List(next.copy())); changed = true }
+        next.clear()
+        touched = false
+        if let Tag.List(entries) = parts.find("minecraft:bundle_contents") {
+            for entry in entries {
+                if let swapped = swap_enchantment(entry, show, depth + 1) { next.push(swapped); touched = true }
+                else { next.push(entry.copy()) }
+            }
+        }
+        if touched { parts.insert("minecraft:bundle_contents", Tag.List(next)); changed = true }
+    }
+    if not changed { return none }
+    var result = fields.copy()
+    if parts.is_empty() { _ = result.remove("components") } else { result.insert("components", Tag.Compound(parts)) }
+    return some(Tag.Compound(result))
+}
+
+// Search the raw bytes first. Decoding every stack would cost far more.
+fn mentions(stack: List<u8>, name: String) -> bool {
+    let wanted = name.to_bytes()
+    if stack.len() < wanted.len() { return false }
+    for i in 0..(stack.len() - wanted.len() + 1) {
+        if stack[i] != wanted[0] { continue }
+        var n: usize = 1
+        while n < wanted.len() and stack[i + n] == wanted[n] { n += 1 }
+        if n == wanted.len() { return true }
+    }
+    return false
+}
+
+fn swap_slots(ctx: RegionCtx, bag: Inventory, first: i32, last: i32, show: bool) ! AbiError {
+    let name = if show { String("veinminer:hidden") } else { String("veinminer:vein_miner") }
+    for slot in first..last {
+        let ok(stack) = ctx.inventory_get(bag, u32.wrap(slot)) else return
+        if stack.is_empty() or not mentions(stack, name) { continue }
+        let ok(item) = from_bytes(stack) else continue
+        let swapped = swap_enchantment(item, show) else continue
+        // A refused write leaves the original item in place.
+        if let err(_) = ctx.inventory_set(bag, u32.wrap(slot), to_bytes(swapped)) { continue }
+    }
+}
+
+const BAG_SLOTS: i32 = 41
+const OWN_SLOTS: i32 = 45
+
+@session(per: Owner.Player)
+pub struct GearScan {
+    pub task_id: u64 = 0
+    pub next: i32 = 0
+    pub tick: i64 = 0
+}
+
+// Calcite shares one small time budget between a player's events and commands.
+// Start late and walk a few slots a tick, so nothing they do meanwhile is dropped.
+fn scan_gear(ctx: RegionCtx, p: Player) ! AbiError {
+    let now = try ctx.server_tick()
+    var scan = try GearScan.of(ctx, p)
+    scan.next = 0
+    // A reload drops tasks but keeps this record.
+    if scan.task_id == 0 or now < scan.tick or now - scan.tick > 40 {
+        let ticker = try CheckGear.after(ctx, TaskOn.Player(p), 10, 1, to_bytes(Tag.LongArray([i64.wrap(p.raw), 0])))
+        scan.task_id = ticker.raw
+        scan.tick = now
+    }
+    try scan.put(ctx, p)
+}
+
+@task
+pub fn check_gear(ctx: RegionCtx, data: List<u8>) ! AbiError {
+    let Tag.LongArray(ids) = try from_bytes(data) else return
+    if ids.len() != 2 { return }
+    let p = Player { raw: u64.wrap(ids[0]) }
+    if ids[1] == 1 { try scan_gear(ctx, p); return }
+    var scan = try GearScan.of(ctx, p)
+    let policy = try MiningPolicy.of(ctx)
+    if policy.revision > 0 and scan.next < BAG_SLOTS {
+        let last = (scan.next + 5).min(BAG_SLOTS)
+        try swap_slots(ctx, try ctx.player_inventory(p), scan.next, last, policy.enchant)
+        scan.next = last
+        scan.tick = try ctx.server_tick()
+        if last < BAG_SLOTS { try scan.put(ctx, p); return }
+    }
+    if let err(e) = ctx.task_cancel(Task { raw: scan.task_id }) {
+        if e.code != STATUS_STALE_HANDLE { fail e }
+    }
+    try GearScan.clear(ctx, p)
+}
+
+@task
+pub fn refresh_gear(ctx: GlobalCtx, _data: List<u8>) ! AbiError {
+    for info in try ctx.server_players() {
+        _ = try CheckGear.after(ctx, TaskOn.Player(Player { raw: info.player }), 1, 0, to_bytes(Tag.LongArray([i64.wrap(info.player), 1])))
+    }
+}
+
+// Never listen to container_open here. It can be cancelled, so Calcite refuses to open
+// a chest or menu whenever this player has used up the plugin's time. Stored items
+// change once they are taken out. The listeners below only observe for the same reason.
+@on("container_close", priority: Priority.Observe)
+pub fn pack_up(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("inventory") else return
+    // Nothing moves in VeinMiner's own chests.
+    let ok(size) = ctx.inventory_size(Inventory { raw: raw }) else return
+    if size == OWN_SLOTS { return }
+    let p = e.player("player") else return
+    try scan_gear(ctx, p)
+}
+
+@on("player_slot_change", priority: Priority.Observe)
+pub fn slot_changed(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let slot = e.get<i32>("new_slot") else return
+    let policy = try MiningPolicy.of(ctx)
+    if policy.revision <= 0 or slot < 0 or slot > 8 { return }
+    try swap_slots(ctx, try ctx.player_inventory(p), slot, slot + 1, policy.enchant)
+}
+
+@on("item_pickup", priority: Priority.Observe)
+pub fn picked_up(ctx: RegionCtx, e: Event) ! AbiError {
+    let item = e.fields.find("item") else return
+    let Tag.Compound(fields) = item else return
+    let Tag.Compound(_) = fields.find("components") else return
+    let p = e.player("player") else return
+    if let _ = swap_enchantment(item, (try MiningPolicy.of(ctx)).enchant) { try scan_gear(ctx, p) }
 }
 
 @session(per: Owner.Player)
@@ -1288,13 +1562,35 @@ fn alert(ctx: RegionCtx, p: Player, left: i32, sound: bool) ! AbiError {
     try play_tone(ctx, p, try Features.of(ctx), false)
 }
 
-@nbt
-pub struct Candidate {
-    pub pos: BlockPos
-    pub state: u32
+// Store only confirmed anchors and terminal misses across tickets. Indices
+// in a BreakTarget are local to one submission and never survive completion.
+struct Frontier {
+    pub anchors: List<i32> = []
+    pub rejected: List<i32> = []
+    pub cursor: i32 = 0
 }
 
-// The queue is breadth-first. Only a confirmed prefix may be harvested.
+// NBT arrays keep large veins compact. Avoid encoding thousands of individual
+// list elements when persisting progress between successive server ticks.
+fn save_frontier(ctx: RegionCtx, p: Player, f: Frontier) ! AbiError {
+    var row = LinkedMap<String, Tag>()
+    row.insert("anchors", Tag.IntArray(f.anchors.copy()))
+    row.insert("rejected", Tag.IntArray(f.rejected.copy()))
+    row.insert("cursor", Tag.Int(f.cursor))
+    try ctx.data_write(DATA_OWNER_PLAYER, p.raw, LIFETIME_SESSION, "frontier", to_bytes(Tag.Compound(row)))
+}
+
+fn load_frontier(ctx: RegionCtx, p: Player) -> Frontier? ! AbiError {
+    let raw = try ctx.data_read(DATA_OWNER_PLAYER, p.raw, LIFETIME_SESSION, "frontier")
+    if raw.is_empty() { return none }
+    let Tag.Compound(row) = try from_bytes(raw) else return none
+    let Tag.IntArray(anchors) = row.find("anchors") else return none
+    let Tag.IntArray(rejected) = row.find("rejected") else return none
+    let Tag.Int(cursor) = row.find("cursor") else return none
+    if anchors.is_empty() or cursor < 0 or usize.wrap(cursor) > anchors.len() { return none }
+    return some(Frontier { anchors: anchors.copy(), rejected: rejected.copy(), cursor: cursor })
+}
+
 @session(per: Owner.Player)
 pub struct Chain {
     pub task_id: u64 = 0
@@ -1302,7 +1598,10 @@ pub struct Chain {
     pub origin: i64 = 0
     pub world: u64 = 0
     pub start: i64 = 0
-    pub pending: List<i64> = []
+    pub ticket: i64 = 0
+    pub offset: i32 = 0
+    pub pending: List<i32> = []
+    pub terminal: String = ""
     pub track: bool = false
     pub root_xp: i32 = 0
     pub root_damage: i32 = -1
@@ -1310,15 +1609,17 @@ pub struct Chain {
     pub food_rate: i32 = 0
     pub revision: i64 = 0
     pub instant: bool = true
-    pub expanded: i32 = 0
     pub sent: i64 = 0
     pub count: i32 = 0
     pub cap: i32 = 0
     pub interval: i32 = 2
-    pub radius: i32 = 6
+    pub ticket_size: i32 = 8
+    pub radius: i32 = 16
+    pub diagonal: bool = false
     pub family: List<String> = []
-    pub queue: List<Candidate> = []
-    pub distant: List<BlockPos> = []
+    pub root: BlockPos = BlockPos { x: 0, y: 0, z: 0 }
+    pub first_state: u32 = 0
+    pub failure: String = ""
 }
 
 fn underfoot(pos: BlockPos, x: f64, y: f64, z: f64) -> bool {
@@ -1331,39 +1632,120 @@ fn same(a: BlockPos, b: BlockPos) -> bool {
     return a.x == b.x and a.y == b.y and a.z == b.z
 }
 
-fn discover(ctx: RegionCtx, c: mut Chain) {
-    let here = c.queue[usize.wrap(c.expanded)].pos
-    c.expanded += 1
-    let root = c.queue[0].pos
-    // Finish the six faces even if the first candidate would fill the cap.
-    // A range miss can free its place. Only submit spends the remaining cap.
-    for i in 0..6 {
-        var pos = here
-        match i {
-            0 => pos.x += 1,
-            1 => pos.x -= 1,
-            2 => pos.y += 1,
-            3 => pos.y -= 1,
-            4 => pos.z += 1,
-            _ => pos.z -= 1,
-        }
-        let dx = pos.x - root.x
-        let dy = pos.y - root.y
-        let dz = pos.z - root.z
-        if dx * dx + dy * dy + dz * dz > c.radius * c.radius { continue }
-        var known = false
-        for prior in c.queue {
-            if same(prior.pos, pos) { known = true; break }
-        }
-        if known { continue }
-        for skipped in c.distant {
-            if same(skipped, pos) { known = true; break }
-        }
-        if known { continue }
-        let ok(state) = ctx.block_get(World { raw: c.world }, pos) else continue
-        let ok(id) = block_id(ctx, state) else continue
-        if c.family.contains(id) { c.queue.push(Candidate { pos: pos, state: state }) }
+// Within radius 16 all three coordinates fit in six bits each.
+fn key_of(root: BlockPos, pos: BlockPos) -> i32 {
+    return (pos.x - root.x + 16) + 64 * (pos.z - root.z + 16) + 4096 * (pos.y - root.y + 16)
+}
+
+fn position(root: BlockPos, key: i32) -> BlockPos {
+    return BlockPos { x: root.x + (key & 63) - 16, y: root.y + (key >> 12) - 16, z: root.z + ((key >> 6) & 63) - 16 }
+}
+
+// Keep the large traversal and batch state out of high-frequency callbacks.
+// flags = hold sneak, protect footing, route XP, measure wear. Negative stops.
+fn write_gate(ctx: RegionCtx, p: Player, c: Chain, flags: i64) ! AbiError {
+    var row = LinkedMap<String, Tag>()
+    row.insert("gate", Tag.LongArray([c.origin, c.revision, flags, i64(c.root.x), i64(c.root.y), i64(c.root.z), i64.wrap(c.world)]))
+    row.insert("keys", Tag.IntArray(c.pending.copy()))
+    try ctx.data_write(DATA_OWNER_PLAYER, p.raw, LIFETIME_SESSION, "active", to_bytes(Tag.Compound(row)))
+}
+
+fn active_target(ctx: RegionCtx, p: Player, origin: i64, pos: BlockPos) -> List<i64>? ! AbiError {
+    let bytes = try ctx.data_read(DATA_OWNER_PLAYER, p.raw, LIFETIME_SESSION, "active")
+    if bytes.is_empty() { return none }
+    let Tag.Compound(row) = try from_bytes(bytes) else return none
+    let Tag.LongArray(g) = row.find("gate") else return none
+    if g.len() != 7 or g[0] != origin or origin <= 0 { return none }
+    let Tag.IntArray(keys) = row.find("keys") else return none
+    let root = BlockPos { x: i32.wrap(g[3]), y: i32.wrap(g[4]), z: i32.wrap(g[5]) }
+    if (pos.x - root.x).abs() > 16 or (pos.z - root.z).abs() > 16 or (pos.y - root.y).abs() > 16 { return none }
+    if not keys.contains(key_of(root, pos)) { return none }
+    return some(g.copy())
+}
+
+fn neighbor(here: BlockPos, i: i32) -> BlockPos {
+    var pos = here
+    match i {
+        0 => pos.x += 1,
+        1 => pos.x -= 1,
+        2 => pos.y += 1,
+        3 => pos.y -= 1,
+        4 => pos.z += 1,
+        5 => pos.z -= 1,
+        _ => {
+            // Four XY, XZ, YZ edges each, followed by eight corners.
+            let n = i - 6
+            let a = if (n & 1) == 0 { -1 } else { 1 }
+            let b = if (n & 2) == 0 { -1 } else { 1 }
+            if n < 4 { pos.x += a; pos.y += b }
+            else if n < 8 { pos.x += a; pos.z += b }
+            else if n < 12 { pos.y += a; pos.z += b }
+            else { pos.x += a; pos.y += b; pos.z += if n < 16 { -1 } else { 1 } }
+        },
     }
+    return pos
+}
+
+// Snapshot 8-cubes lazily and only for this discovery callback. Calcite
+// validates exact states on admission and again on the actual break.
+fn tile_state(ctx: RegionCtx, world: World, pos: BlockPos, tiles: mut Map<(i32, i32, i32), List<u8>>) -> u32? {
+    let x = pos.x & -8
+    let y = pos.y & -8
+    let z = pos.z & -8
+    let key = (x, y, z)
+    if not tiles.contains(key) {
+        let box = BlockBox { min_x: x, min_y: y, min_z: z, max_x: x + 7, max_y: y + 7, max_z: z + 7 }
+        match ctx.blocks_read(world, box) {
+            ok(bytes) => tiles.insert(key, bytes),
+            err(_) => tiles.insert(key, []),
+        }
+    }
+    let bytes = tiles.find(key) else return none
+    if bytes.len() != 2048 { return none }
+    let j = usize.wrap(4 * (64 * (pos.y - y) + 8 * (pos.z - z) + pos.x - x))
+    return some(u32(bytes[j]) | (u32(bytes[j + 1]) << 8) | (u32(bytes[j + 2]) << 16) | (u32(bytes[j + 3]) << 24))
+}
+
+fn discover(ctx: RegionCtx, p: Player, c: mut Chain, f: mut Frontier, saved: bool) -> List<BreakTarget> ! AbiError {
+    let budget = (c.cap - c.count).min(if c.instant { c.ticket_size } else { 1 })
+    var targets = List<BreakTarget>()
+    let world = World { raw: c.world }
+    let loc = try ctx.player_location(p)
+    let directions = if c.diagonal { 26 } else { 6 }
+    var known = Set<i32>()
+    for key in f.anchors { known.insert(key) }
+    for key in f.rejected { known.insert(key) }
+    var tiles = Map<(i32, i32, i32), List<u8>>()
+    var types = Map<u32, bool>()
+    var local = 0
+    // Limit a sparse search too, even when no ore remains.
+    for _ in 0..48 {
+        let confirmed = usize.wrap(f.cursor) < f.anchors.len()
+        if not confirmed and local >= i32.wrap(targets.len()) { break }
+        let here = if confirmed { position(c.root, f.anchors[usize.wrap(f.cursor)]) } else { targets[usize.wrap(local)].pos }
+        for i in 0..directions {
+            let pos = neighbor(here, i)
+            let dx = pos.x - c.root.x
+            let dy = pos.y - c.root.y
+            let dz = pos.z - c.root.z
+            if dx * dx + dy * dy + dz * dz > c.radius * c.radius { continue }
+            let key = key_of(c.root, pos)
+            if known.contains(key) { continue }
+            known.insert(key)
+            let state = tile_state(ctx, world, pos, mut tiles) else continue
+            if not types.contains(state) {
+                let ok(id) = block_id(ctx, state) else continue
+                types.insert(state, c.family.contains(id))
+            }
+            if not types[state] { continue }
+            if saved and underfoot(pos, loc.x, loc.y, loc.z) { c.failure = "Footing Saved"; continue }
+            c.pending.push(key)
+            targets.push(BreakTarget { pos: pos, expected: state, parent: if confirmed { 0u32 } else { u32.wrap(local + 1) } })
+            if i32.wrap(targets.len()) >= budget { return targets }
+        }
+        if confirmed { f.cursor += 1 } else { local += 1 }
+    }
+    return targets
 }
 
 // A one-shot callback can be skipped at the host tick cutoff. Keep one
@@ -1384,6 +1766,8 @@ fn clear_chain(ctx: RegionCtx, p: Player, c: Chain) ! AbiError {
             if e.code != STATUS_STALE_HANDLE { fail e }
         }
     }
+    try write_gate(ctx, p, Chain(), -1)
+    try save_frontier(ctx, p, Frontier())
     try Chain.clear(ctx, p)
 }
 
@@ -1400,22 +1784,17 @@ fn collect_xp(ctx: RegionCtx, e: Event) ! AbiError {
     if xp > 0 { try ctx.event_set_field("instant_xp", to_bytes(Tag.Byte(1))) }
 }
 
-fn linked_harvest(ctx: RegionCtx, p: Player, e: Event, r: MiningPolicy) ! AbiError {
+fn linked_harvest(ctx: RegionCtx, p: Player, e: Event) ! AbiError {
     let op = e.get<i64>("op") else return
     let origin = e.get<i64>("origin") else return
     let world = e.get<u64>("world") else return
     let pos = e.get<BlockPos>("pos") else return
     let state = e.get<u32>("state") else return
-    let c = try Chain.of(ctx, p)
-    if origin <= 0 or op <= 0 or op == origin or c.origin != origin or c.world != world or c.revision != r.revision { return }
-    for i in 0..c.pending.len() {
-        let target = c.queue[usize.wrap(c.count) + i]
-        if target.state == state and same(target.pos, pos) {
-            if r.instant_xp { try collect_xp(ctx, e) }
-            if c.track { if let err(_) = sample_extra(ctx, p, e, op, c, i) { return } }
-            return
-        }
-    }
+    if op <= 0 or op == origin { return }
+    let gate = try active_target(ctx, p, origin, pos) else return
+    if gate[6] != i64.wrap(world) or gate[2] < 0 { return }
+    if (gate[2] & 4) != 0 { try collect_xp(ctx, e) }
+    if (gate[2] & 8) != 0 { if let err(_) = sample_extra(ctx, p, e, op, origin, world, pos, state) { return } }
 }
 
 @on("player_mined")
@@ -1423,8 +1802,7 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
     let secondary = e.get<bool>("secondary") else return
     let p = e.player("player") else return
     if secondary {
-        let policy = try MiningPolicy.of(ctx)
-        if policy.enabled { try linked_harvest(ctx, p, e, policy) }
+        try linked_harvest(ctx, p, e)
         return
     }
     let rules = try Rules.of(ctx)
@@ -1439,10 +1817,18 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
     let op = e.get<i64>("op") else return
     let origin = e.get<i64>("origin") else return
     if op <= 0 or op != origin { return }
-    let prior = try Chain.of(ctx, p)
+    var prior = try Chain.of(ctx, p)
     let now = try ctx.server_tick()
     if now <= prior.stopped + 1 { return }
-    if prior.origin != 0 { try clear_chain(ctx, p, prior) }
+    if prior.origin != 0 {
+        if prior.ticket > 0 {
+            if let ok(page) = poll_breaks(ctx, prior.ticket, prior.offset) {
+                var discarded = Frontier()
+                _ = try account_page(ctx, p, mut prior, mut discarded, page)
+            }
+        }
+        try clear_chain(ctx, p, prior)
+    }
     if left <= reserve or prefs.mode == "off" or not (try UseVein.check(ctx, p)) { return }
     if prefs.mode == "sneak" and not (try sneaking(ctx, p)) { return }
     let stack = try held(ctx, p)
@@ -1459,10 +1845,12 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
     let cap = prefs.limit.min(try cap_for(ctx, p, rules))
     var c = Chain { origin: op, world: world, start: now, count: 1,
         revision: rules.revision, wear: wear, instant: rules.instant, food_rate: if rules.hunger { rules.hunger_cost } else { 0 },
-        cap: cap, radius: rules.radius, interval: rules.interval,
-        family: members, queue: [Candidate { pos: pos, state: state }] }
-    discover(ctx, mut c)
-    if c.queue.len() <= 1 { return }
+        cap: cap, radius: rules.radius, ticket_size: rules.ticket_size, interval: rules.interval,
+        family: members, root: pos, diagonal: kind == 0 }
+    var frontier = Frontier { anchors: [key_of(pos, pos)] }
+    let initial = try discover(ctx, p, mut c, mut frontier, prefs.footing or rules.footing)
+    if initial.is_empty() { return }
+    c.first_state = initial[0].expected
     // The direct harvest is part of a chain only after discovering a neighbor.
     // A single block, a disabled family or a normal swing keeps vanilla orbs.
     if rules.instant_xp { try collect_xp(ctx, e) }
@@ -1471,37 +1859,9 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
         c.root_xp = (e.get<i32>("xp") ?? 0).max(0)
         if let ok(n) = measured_wear(ctx, p, pos, state, world) { c.root_damage = n }
     }
-    if c.instant { try submit(ctx, p, mut c, prefs, mining_policy(rules), left) }
+    try save_frontier(ctx, p, frontier)
+    if c.instant { try submit(ctx, p, mut c, prefs, mining_policy(rules), left, initial) }
     else { try save_progress(ctx, p, mut c, u32.wrap(rules.interval)) }
-}
-
-// Results are global and have no player handle. A bounded mailbox hands the
-// receipt back to the player's next regional task, even after a region move.
-// Check both IDs and the position. An overwritten or missing receipt times out.
-fn mailbox(request: i64) -> String {
-    return "receipt_{request % 512}"
-}
-
-@on("player_break_result")
-pub fn result_ready(ctx: GlobalCtx, e: Event) ! AbiError {
-    let request = e.get<i64>("request") else return
-    let origin = e.get<i64>("origin") else return
-    if request <= 0 or origin <= 0 { return }
-    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, mailbox(request), to_bytes(Tag.Compound(e.fields.copy())))
-}
-
-fn receipt(ctx: RegionCtx, c: Chain, index: usize) -> String? ! AbiError {
-    let bytes = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, mailbox(c.pending[index]))
-    if bytes.is_empty() { return none }
-    let Tag.Compound(m) = try from_bytes(bytes) else return none
-    let Tag.Long(id) = m.find("request") else return none
-    let Tag.Long(origin) = m.find("origin") else return none
-    let Tag.IntArray(pos) = m.find("pos") else return none
-    let Tag.String(reason) = m.find("reason") else return none
-    if id != c.pending[index] or origin != c.origin or pos.len() != 3 { return none }
-    let target = c.queue[usize.wrap(c.count) + index].pos
-    if target.x != pos[0] or target.y != pos[1] or target.z != pos[2] { return none }
-    return some(reason.copy())
 }
 
 fn finish(ctx: RegionCtx, p: Player, c: Chain, note: String) ! AbiError {
@@ -1527,40 +1887,12 @@ fn reason_text(reason: String) -> String {
     return match reason {
         "denied" => String("Protected"),
         "tool_changed" => String("Tool Changed"),
+        "tool_reserve" => String("Tool Protected"),
         "out_of_reach" => String("Out of Reach"),
         "stale" => String("Block Changed"),
         "not_harvestable" => String("Cannot Harvest"),
         _ => String("Stopped"),
     }
-}
-
-// The host executes queued requests one by one. An earlier rejection, stale
-// target or missing result closes the rest of that burst before removal.
-fn linked_allowed(ctx: RegionCtx, p: Player, e: Event, r: MiningPolicy, prefs: Settings) -> bool ! AbiError {
-    let c = try Chain.of(ctx, p)
-    let origin = e.get<i64>("origin") else return false
-    if c.origin != origin or c.pending.is_empty() { return true }
-    if c.stopped >= 0 { return false }
-    let pos = e.get<BlockPos>("pos") else return false
-    for i in 0..c.pending.len() {
-        let candidate = c.queue[usize.wrap(c.count) + i]
-        if not same(candidate.pos, pos) { continue }
-        if i > 0 {
-            let prev = try receipt(ctx, c, i - 1) else return false
-            if prev != "mined" { return false }
-        }
-        if not r.enabled or c.revision != r.revision { return false }
-        if r.hold_sneak and prefs.mode == "sneak" {
-            let snap = try local_player(ctx, p) else return false
-            if (snap.flags & 2) == 0 { return false }
-        }
-        if prefs.footing or r.footing {
-            let loc = try ctx.player_location(p)
-            if underfoot(pos, loc.x, loc.y, loc.z) { return false }
-        }
-        return true
-    }
-    return true
 }
 
 fn charge(ctx: RegionCtx, p: Player, rate: i32, n: i32) ! AbiError {
@@ -1578,44 +1910,64 @@ fn charge(ctx: RegionCtx, p: Player, rate: i32, n: i32) ! AbiError {
     try cost.put(ctx, p)
 }
 
-fn submit(ctx: RegionCtx, p: Player, c: mut Chain, prefs: Settings, r: MiningPolicy, left: i32) ! AbiError {
+fn submit(ctx: RegionCtx, p: Player, c: mut Chain, prefs: Settings, r: MiningPolicy, left: i32, targets: List<BreakTarget>) ! AbiError {
     let reserve = prefs.reserve.max(r.reserve)
-    if left <= reserve { try finish(ctx, p, c, "Tool Protected"); return }
+    if left < reserve + c.wear { try finish(ctx, p, c, "Tool Protected"); return }
     let loc = try ctx.player_location(p)
     if loc.world != c.world { try finish(ctx, p, c, "World Changed"); return }
-    // Leave room in the tick for the actual guard, harvest and result events.
-    // Even a two-block opening burst can lose the second receipt on stock Calcite.
-    let burst = 1
-    let budget = burst.min((left - reserve) / c.wear.max(1)).min(c.cap - c.count)
-    if budget <= 0 { try finish(ctx, p, c, "Tool Protected"); return }
-    var note = String("Complete")
-    let scan_end = c.expanded + 3
-    for index in 0..budget {
-        let at = usize.wrap(c.count + index)
-        // Only confirmed blocks may connect a branch to the vein. This
-        // prevents mining through a skipped, unreachable block.
-        while c.queue.len() <= at and c.expanded < c.count and c.expanded < scan_end { discover(ctx, mut c) }
-        if at >= c.queue.len() { break }
-        let target = c.queue[at]
-        if (prefs.footing or r.footing) and underfoot(target.pos, loc.x, loc.y, loc.z) {
-            note = "Footing Saved"; break
-        }
-        let ok(request) = ctx.try_break_as_player(p, World { raw: c.world }, target.pos, target.state, c.origin) else {
-            note = "Block Changed or Unavailable"; break
-        }
-        c.pending.push(request)
+    if targets.is_empty() or c.ticket != 0 or c.count + i32.wrap(targets.len()) > c.cap {
+        try finish(ctx, p, c, "Stopped"); return
     }
-    if c.pending.is_empty() {
-        if note == "Complete" and c.expanded < c.count {
-            try save_progress(ctx, p, mut c, 1)
+    match queue_breaks(ctx, p, World { raw: c.world }, c.origin, targets, reserve) {
+        ok(ticket) => c.ticket = ticket,
+        err(fault) => {
+            let note = if fault.code == STATUS_BUDGET_EXCEEDED { String("Queue Full") } else { String("Block Changed or Unavailable") }
+            try finish(ctx, p, c, note)
             return
-        }
-        if note == "Complete" and not c.distant.is_empty() { note = "Out of Reach" }
-        try finish(ctx, p, c, note)
-        return
+        },
     }
+    var flags = 0i64
+    if r.hold_sneak and prefs.mode == "sneak" { flags += 1 }
+    if r.footing or prefs.footing { flags += 2 }
+    if r.instant_xp { flags += 4 }
+    if c.track { flags += 8 }
+    try write_gate(ctx, p, c, flags)
+    c.offset = 0
     c.sent = try ctx.server_tick()
     try save_progress(ctx, p, mut c, 1)
+}
+
+// A fresh direct harvest can arrive before the next polling task. The host
+// invalidates the previous origin. Account for settled results exactly once
+// before discarding its state. One ticket never exceeds a 64-result page.
+fn account_page(ctx: RegionCtx, p: Player, c: mut Chain, f: mut Frontier, page: BreakBatch) -> bool ! AbiError {
+    if page.origin != c.origin or page.offset != c.offset or usize.wrap(page.count) != c.pending.len() { return false }
+    var ops = List<i64>()
+    for outcome in page.results {
+        if usize.wrap(c.offset) >= c.pending.len() { return false }
+        let key = c.pending[usize.wrap(c.offset)]
+        if not same(position(c.root, key), outcome.pos) { return false }
+        c.offset += 1
+        if outcome.reason == "mined" and outcome.op > 0 and outcome.op != c.origin {
+            f.anchors.push(key)
+            if ops.contains(outcome.op) { return false }
+            ops.push(outcome.op)
+        } else {
+            f.rejected.push(key)
+            let why = outcome.reason.copy()
+            if why == "blocked" { continue }
+            if why == "out_of_reach" or why == "denied" or why == "stale" or why == "not_harvestable" {
+                if c.failure.is_empty() or why == "denied" { c.failure = reason_text(why) }
+            } else if c.terminal.is_empty() { c.terminal = reason_text(why) }
+        }
+    }
+    if c.track and not ops.is_empty() {
+        if let err(_) = record_batch(ctx, p, c, ops) { c.track = false }
+    }
+    let n = i32.wrap(ops.len())
+    c.count += n
+    try charge(ctx, p, c.food_rate, n)
+    return true
 }
 
 @task
@@ -1626,53 +1978,57 @@ pub fn advance(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     var c = try Chain.of(ctx, p)
     if c.origin != ids[1] or c.origin == 0 { return }
     let now = try ctx.server_tick()
-    if c.pending.is_empty() and not c.instant and c.stopped < 0 and now >= c.sent and now - c.sent < i64(c.interval) and now - c.start < 200 { return }
     let r = try MiningPolicy.of(ctx)
-    if not c.pending.is_empty() {
-        var successes = 0
-        var note = String()
-        for i in 0..c.pending.len() {
-            let reason = try receipt(ctx, c, i) else {
-                if now - c.sent < 24 { return }
-                note = "No Confirmation"; break
-            }
-            if reason != "mined" {
-                note = reason_text(reason)
-                if reason == "denied" and r.hold_sneak and (try Settings.of(ctx, p)).mode == "sneak" and not (try sneaking(ctx, p)) {
-                    note = "Stopped"
-                }
-                break
-            }
-            successes += 1
+    let loaded = try load_frontier(ctx, p) else { try finish(ctx, p, c, "No Confirmation"); return }
+    var f = loaded
+    if c.ticket > 0 {
+        let ok(page) = poll_breaks(ctx, c.ticket, c.offset) else { try finish(ctx, p, c, "No Confirmation"); return }
+        if page.origin != c.origin or page.offset != c.offset or usize.wrap(page.count) != c.pending.len() {
+            try finish(ctx, p, c, "No Confirmation"); return
         }
-        if c.track and successes > 0 {
-            if let err(_) = record_batch(ctx, p, c, successes) { c.track = false }
+        if page.results.is_empty() and not page.complete() {
+            if now - c.start > 224 { try finish(ctx, p, c, "No Confirmation") }
+            return
         }
-        c.count += successes
+        if not (try account_page(ctx, p, mut c, mut f, page)) { try finish(ctx, p, c, "No Confirmation"); return }
+        if not page.complete() {
+            try save_frontier(ctx, p, f)
+            try c.put(ctx, p)
+            return
+        }
         c.pending.clear()
-        try charge(ctx, p, c.food_rate, successes)
+        c.ticket = 0
+        c.offset = 0
         if c.stopped >= 0 { try clear_chain(ctx, p, c); return }
-        // Only a confirmed range miss can skip a target. A denied,
-        // changed or unconfirmed break always stops the chain.
-        if note == "Out of Reach" and c.distant.len() < 64 {
-            let missed = c.queue.remove(usize.wrap(c.count))
-            c.distant.push(missed.pos)
-            note = ""
-        }
-        if not note.is_empty() { try finish(ctx, p, c, note); return }
+        if not c.terminal.is_empty() { try finish(ctx, p, c, c.terminal); return }
         if c.count >= c.cap { try finish(ctx, p, c, "Limit Reached"); return }
     }
     if c.stopped >= 0 { try clear_chain(ctx, p, c); return }
     if now < c.start or now - c.start >= 200 { try finish(ctx, p, c, "Expired"); return }
+    if not c.instant and c.sent != 0 and now - c.sent < i64(c.interval) {
+        try save_frontier(ctx, p, f)
+        try c.put(ctx, p); return
+    }
     let prefs = try Settings.of(ctx, p)
-    if not r.enabled or r.revision != c.revision or prefs.mode == "off" or not (try UseVein.check(ctx, p)) {
+    if not r.enabled or c.revision != r.revision or prefs.mode == "off" or not (try UseVein.check(ctx, p)) {
         try finish(ctx, p, c, "Stopped"); return
     }
     if r.hold_sneak and prefs.mode == "sneak" and not (try sneaking(ctx, p)) { try finish(ctx, p, c, "Stopped"); return }
-    if not c.instant and c.sent != 0 and now - c.sent < i64(c.interval) {
-        try c.put(ctx, p); return
+    let left = try uses_left(ctx, p)
+    if not c.instant and not c.pending.is_empty() {
+        let first = BreakTarget { pos: position(c.root, c.pending[0]), expected: c.first_state }
+        try submit(ctx, p, mut c, prefs, r, left, [first])
+        return
     }
-    try submit(ctx, p, mut c, prefs, r, try uses_left(ctx, p))
+    let targets = try discover(ctx, p, mut c, mut f, prefs.footing or r.footing)
+    if targets.is_empty() and usize.wrap(f.cursor) >= f.anchors.len() {
+        let note = if c.failure.is_empty() { String("Complete") } else { c.failure.copy() }
+        try finish(ctx, p, c, note)
+        return
+    }
+    try save_frontier(ctx, p, f)
+    if targets.is_empty() { try c.put(ctx, p); return }
+    try submit(ctx, p, mut c, prefs, r, left, targets)
 }
 
 fn display_mode(mode: String) -> String {
@@ -1704,6 +2060,34 @@ fn choice(arg: String, current: i32, low: i32, high: i32) -> i32 {
     return if n >= low and n <= high { n } else { -1 }
 }
 
+// Keep small limits precise. For larger ranges, step through common totals
+// and always offer the exact server cap, including a nonstandard one.
+fn block_steps(high: i32) -> List<i32> {
+    var steps = List<i32>()
+    if high < 2 { return steps }
+    let fine = if high <= 64 { high } else { 32 }
+    for n in 2..(fine + 1) { steps.push(n) }
+    if fine == high { return steps }
+    for n in [40, 48, 56, 64, 80, 96, 100, 125, 150, 200, 250, 300, 400, 500, 600, 750, 900, 1000, 1250, 1500, 1750] {
+        if n >= high { break }
+        steps.push(n)
+    }
+    steps.push(high)
+    return steps
+}
+
+fn block_choice(arg: String, current: i32, high: i32) -> i32 {
+    if high < 2 { return -1 }
+    if arg != "next" and arg != "prev" { return choice(arg, current, 2, high) }
+    var previous = high
+    for n in block_steps(high) {
+        if arg == "next" and n > current { return n }
+        if arg == "prev" and n >= current { return previous }
+        previous = n
+    }
+    return if arg == "next" { 2 } else { high }
+}
+
 fn reserve_choice(arg: String, current: i32) -> i32 {
     if arg == "next" { return match current { 0 => 1, 1 => 3, 3 => 5, _ => 0 } }
     if arg == "prev" { return match current { 0 => 5, 5 => 3, 3 => 1, _ => 0 } }
@@ -1725,6 +2109,7 @@ fn change_player(ctx: RegionCtx, p: Player, key: String, arg: String) ! AbiError
         "stop" => {
             var cancelled = try Chain.of(ctx, p)
             cancelled.stopped = try ctx.server_tick()
+            try write_gate(ctx, p, cancelled, -1)
             try cancelled.put(ctx, p)
             try tell(ctx, p, Text.parse(chat_row([chat_field(l, "current_vein", "Stopped"), chat_field(l, "mode", display_mode(s.mode))])))
             return
@@ -1740,7 +2125,7 @@ fn change_player(ctx: RegionCtx, p: Player, key: String, arg: String) ! AbiError
             if s.mode != "off" { s.last = s.mode.copy() }
         },
         "limit" => {
-            let n = choice(arg, s.limit.min(cap), 2, cap)
+            let n = block_choice(arg, s.limit.min(cap), cap)
             if n < 2 { try tell(ctx, p, error_text(l.t("limit_hint").replace("%cap%", "{cap}"))); return }
             s.limit = n
         },
@@ -1770,6 +2155,7 @@ fn change_player(ctx: RegionCtx, p: Player, key: String, arg: String) ! AbiError
     var active = try Chain.of(ctx, p)
     if active.origin != 0 {
         active.stopped = try ctx.server_tick()
+        try write_gate(ctx, p, active, -1)
         try active.put(ctx, p)
     }
     try s.put(ctx, p)
@@ -1798,6 +2184,7 @@ fn set_tools(ctx: RegionCtx, p: Player, owner: bool, key: String, value: String)
         var active = try Chain.of(ctx, p)
         if active.origin != 0 {
             active.stopped = try ctx.server_tick()
+            try write_gate(ctx, p, active, -1)
             try active.put(ctx, p)
         }
     }
@@ -1933,9 +2320,11 @@ fn owner_help(ctx: RegionCtx, p: Player) ! AbiError {
     help_entry(mut parts, l.t("example"), "/vm admin instant_xp on", "/vm admin instant_xp on", true)
     admin_keys(mut parts, l.t("caps"), ["max_blocks", "extended_max"])
     help_label(mut parts, l.t("range"), true)
-    parts.push(help_span("2–64", "green"))
+    parts.push(help_span("2–{MAX_TOTAL_BLOCKS}", "green"))
     admin_keys(mut parts, l.t("values"), ["interval", "radius", "reserve", "hunger_cost"])
-    help_entry(mut parts, l.t("worlds"), "worlds <list>", "/vm admin worlds ")
+    help_entry(mut parts, l.t("worlds"), "world <name>", "/vm admin world ")
+    parts.push(help_span(", ", "gray"))
+    parts.push(command_link("worlds <list>", "/vm admin worlds "))
     help_label(mut parts, l.t("block_families"), true)
     parts.push(command_link("family", "/vm admin family "))
     parts.push(help_span(", ", "gray"))
@@ -2012,20 +2401,21 @@ fn change_owner(ctx: RegionCtx, p: Player, key: String, arg: String) ! AbiError 
                 }
             }
         },
-        "max_blocks" => r.cap = choice(arg, r.cap, 2, 64),
-        "extended_max" => r.extended = choice(arg, r.extended, 2, 64),
+        "max_blocks" => r.cap = block_choice(arg, r.cap, MAX_TOTAL_BLOCKS),
+        "extended_max" => r.extended = block_choice(arg, r.extended, MAX_TOTAL_BLOCKS),
         "interval" => r.interval = choice(arg, r.interval, 1, 20),
-        "radius" => r.radius = choice(arg, r.radius, 1, 6),
+        "radius" => r.radius = choice(arg, r.radius, 1, MAX_SEARCH_RADIUS),
         "reserve" => r.reserve = reserve_choice(arg, r.reserve),
         "hunger_cost" => r.hunger_cost = choice(arg, r.hunger_cost, 1, 16),
-        "worlds" => {
-            if cycle {
-                let loc = try ctx.player_location(p)
-                let name = try ctx.world_name(World { raw: loc.world })
-                if allows_world(r, name) { r.excluded_worlds.push(name.copy()) }
+        "world" | "worlds" => {
+            if key == "world" {
+                if not (try known_worlds(ctx, r)).contains(arg) { try tell(ctx, p, error_text(l.t("error_unknown_world").replace("%id%", arg))); return }
+                // Keep the listed order, so a second click on the same slot undoes the first.
+                try KnownWorlds { names: try known_worlds(ctx, r) }.put(ctx)
+                if allows_world(r, arg) { r.excluded_worlds.push(arg.copy()) }
                 else {
-                    r.excluded_worlds = without(r.excluded_worlds, name)
-                    if not r.worlds.contains("*") and not r.worlds.contains(name) { r.worlds.push(name.copy()) }
+                    r.excluded_worlds = without(r.excluded_worlds, arg)
+                    if not r.worlds.contains("*") and not r.worlds.contains(arg) { r.worlds.push(arg.copy()) }
                 }
             } else { r.worlds = arg.split(","); r.excluded_worlds.clear() }
             if r.excluded_worlds.len() > 64 or r.worlds.is_empty() or r.worlds.len() > 64 or (r.worlds.contains("*") and r.worlds.len() > 1) {
@@ -2067,7 +2457,7 @@ fn change_owner(ctx: RegionCtx, p: Player, key: String, arg: String) ! AbiError 
         _ => { try owner_help(ctx, p); return },
     }
     if r.cap < 2 or r.extended < 2 or r.interval < 1 or r.radius < 1 or r.reserve < 0 or r.hunger_cost < 1 {
-        let limits = chat_row([chat_field(l, "block_caps", "2–64"), chat_field(l, "radius", "1–6"), chat_field(l, "interval", "1–20")])
+        let limits = chat_row([chat_field(l, "block_caps", "2–{MAX_TOTAL_BLOCKS}"), chat_field(l, "radius", "1–{MAX_SEARCH_RADIUS}"), chat_field(l, "interval", "1–20")])
         let costs = chat_row([chat_field(l, "hunger_cost", "1–16"), chat_field(l, "reserve", "0, 1, 3, 5")])
         try tell(ctx, p, Text.parse("<red>{Text.plain(l.t("no_changes")).markup}\n{limits}\n{costs}")); return
     }
@@ -2083,6 +2473,23 @@ fn numbers(low: i32, high: i32) -> List<String> {
     var result = List<String>()
     for n in low..(high + 1) { result.push("{n}") }
     return result
+}
+
+// Keep autocomplete bounded without hiding exact numeric input.
+fn block_options(high: i32, prefix: String) -> List<String> {
+    var options = List<String>()
+    for n in block_steps(high) { options.push("{n}") }
+    if high <= 64 or prefix.is_empty() or prefix.len() > 4 { return options }
+    let value = i32.parse(prefix) else return options
+    if value <= 0 or value > high or prefix != "{value}" { return options }
+    if value >= 2 and not options.contains(prefix) { options.push(prefix.copy()) }
+    let first = value * 10
+    if first <= high {
+        for n in first..(high.min(first + 9) + 1) {
+            if not options.contains("{n}") { options.push("{n}") }
+        }
+    }
+    return options
 }
 
 fn words(input: String) -> List<String> {
@@ -2127,7 +2534,7 @@ fn choices(ctx: RegionCtx, p: Player, partial: String) -> List<String> ! AbiErro
             if (try Features.of(ctx)).presets { options.push("preset") }
             options.push("tools")
             for name in categories() { options.push(name.copy()) }
-            for name in ["max_blocks", "extended_max", "interval", "radius", "reserve", "hunger_cost", "worlds", "family", "add", "remove", "reset", "status", "help"] {
+            for name in ["max_blocks", "extended_max", "interval", "radius", "reserve", "hunger_cost", "world", "worlds", "family", "add", "remove", "reset", "status", "help"] {
                 options.push(String(name))
             }
         } else if depth == 2 {
@@ -2139,13 +2546,14 @@ fn choices(ctx: RegionCtx, p: Player, partial: String) -> List<String> ! AbiErro
             else if owner_flags().contains(key) { options = ["on", "off"] }
             else {
                 options = match key {
-                    "max_blocks" | "extended_max" => numbers(2, 64),
+                    "max_blocks" | "extended_max" => block_options(MAX_TOTAL_BLOCKS, prefix),
                     "interval" => numbers(1, 20),
-                    "radius" => numbers(1, 6),
+                    "radius" => numbers(1, MAX_SEARCH_RADIUS),
                     "hunger_cost" => numbers(1, 16),
                     "reserve" => [String("0"), "1", "3", "5"],
                     "family" | "remove" => r.families.copy(),
-                    "worlds" => [String("*"), try ctx.world_name(World { raw: (try ctx.player_location(p)).world })],
+                    "world" => try known_worlds(ctx, r),
+                    "worlds" => { var names = try known_worlds(ctx, r); names.push("*"); names },
                     _ => List<String>(),
                 }
             }
@@ -2159,7 +2567,7 @@ fn choices(ctx: RegionCtx, p: Player, partial: String) -> List<String> ! AbiErro
             "volume" => options = numbers(0, 100),
             "language" => { options = ["auto"]; for code in (try LanguageFiles.of(ctx)).codes { options.push(code.copy()) } },
             "mode" => options = ["sneak", "always", "off"],
-            "limit" => options = numbers(2, try cap_for(ctx, p, r)),
+            "limit" => options = block_options(try cap_for(ctx, p, r), prefix),
             "reserve" => { for use_count in [0, 1, 3, 5] { if use_count >= r.reserve { options.push("{use_count}") } } },
             "feedback" => { if r.feedback { options = ["on", "off"] } },
             "footing" => { if not r.footing { options = ["on", "off"] } },
@@ -2241,6 +2649,8 @@ fn vm(ctx: RegionCtx, cmd: CommandInput, p: Player) ! Text {
             return
         }
         if arg == "tools" and setting == none { try open_menu(ctx, p, 20); return }
+        if arg == "family" and setting == none { try open_menu(ctx, p, 10); return }
+        if (arg == "world" or arg == "worlds") and setting == none { try open_menu(ctx, p, WORLD_PAGE); return }
         if category(arg) >= 0 {
             let selection = setting else { try owner_help(ctx, p); return }
             try set_tools(ctx, p, true, arg, selection)
@@ -2304,9 +2714,24 @@ pub fn quit(ctx: RegionCtx, e: Event) ! AbiError {
     try BeforeWear.clear(ctx, p)
 }
 
+@on("player_join")
+pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    try remember_world(ctx, p)
+    try scan_gear(ctx, p)
+}
+
+@on("player_change_world")
+pub fn moved(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    try remember_world(ctx, p)
+}
+
 @on("hot_restart_adopt")
 pub fn adopted(ctx: RegionCtx, e: Event) ! AbiError {
     let p = e.player("player") else return
+    try GearScan.clear(ctx, p)
+    try scan_gear(ctx, p)
     try Menu.clear(ctx, p)
     try clear_chain(ctx, p, try Chain.of(ctx, p))
 }
@@ -2325,7 +2750,7 @@ fn lore_line(line: String) -> Tag {
     // Match the longest hint first. Punctuation and explanations keep the lore color.
     let normal = String("#C5CFD7")
     if line.contains("/vm ") {
-        for command in [String("/vm admin add"), "/vm preview", "/vm admin", "/vm toggle", "/vm stop", "/vm help", "/vm limit"] {
+        for command in [String("/vm admin max_blocks"), "/vm admin extended_max", "/vm admin add", "/vm admin help", "/vm preview", "/vm admin", "/vm toggle", "/vm stop", "/vm help", "/vm limit"] {
             let parts = line.split(command)
             if parts.len() == 2 {
                 return menu_line(parts[0], normal, false, [menu_line(command, "green"), menu_line(parts[1], normal)])
@@ -2440,7 +2865,8 @@ fn describe(lore: mut List<Tag>, line: String, multiple: bool) {
         if word.is_empty() { continue }
         if not tokens.is_empty() {
             let i = tokens.len() - 1
-            if tokens[i].ends_with("/vm") or (tokens[i].ends_with("/vm admin") and word.starts_with("add")) {
+            if tokens[i].ends_with("/vm") or (tokens[i].ends_with("/vm admin") and
+                (word.starts_with("add") or word.starts_with("max_blocks") or word.starts_with("extended_max"))) {
                 tokens[i] = "{tokens[i]} {word}"
                 continue
             }
@@ -2576,14 +3002,13 @@ fn player_view(l: Language, ctx: RegionCtx, p: Player, view: Inventory, rules: R
     }
 }
 
-fn owner_view(l: Language, ctx: RegionCtx, view: Inventory, rules: Rules, world: String, page: i32) ! AbiError {
+fn owner_view(l: Language, ctx: RegionCtx, view: Inventory, rules: Rules, page: i32) ! AbiError {
     let toggle = l.t("click_to_toggle")
     let adjust = l.t("adjust")
     try button(ctx, view, 4, "minecraft:comparator", l.t("server_settings"), l.t("page_number").replace("%page%", "{page}").replace("%pages%", "2"),
-        [l.t("lore_changes_apply_to_everyone"), l.t("lore_use_vm_admin_for_commands").replace("%command%", "/vm admin")], l.t("press_esc_to_close"), "#FFCF72", false, true)
+        [l.t("lore_changes_apply_to_everyone"), l.t("lore_use_vm_admin_for_commands").replace("%command%", "/vm admin help")], l.t("press_esc_to_close"), "#FFCF72", false, true)
     if page == 1 {
         let speed = if rules.instant { l.t("instant") } else { l.t("normal") }
-        let dimension = world.replace("minecraft:", "")
         try button(ctx, view, 10, "minecraft:lever", l.t("vein_mining"), switch_label(l, rules.enabled),
             [l.t("lore_allow_players_to_mine_connected_blocks")], toggle)
         try button(ctx, view, 12, "minecraft:firework_rocket", l.t("break_speed"), speed,
@@ -2592,22 +3017,24 @@ fn owner_view(l: Language, ctx: RegionCtx, view: Inventory, rules: Rules, world:
             [l.t("lore_ticks_between_extra_breaks"), l.t("lore_only_used_at_normal_speed")], adjust, "#64E3DE", false, true)
         try button(ctx, view, 16, "minecraft:spyglass", l.t("search_radius"), quantity(l, rules.radius, "blocks"),
             [l.t("lore_measured_from_the_first_block"), l.t("lore_player_reach_still_applies")], adjust, "#64E3DE", false, true)
+        let exact = l.t("lore_use_vm_limit_for_an_exact_number")
         try button(ctx, view, 19, "minecraft:iron_ingot", l.t("player_block_cap"), quantity(l, rules.cap, "blocks"),
-            [l.t("lore_sets_the_highest_block_limit_a_regular"), l.t("includes_the_first_block")], adjust, "#64E3DE", false, true)
+            [l.t("lore_sets_the_highest_block_limit_a_regular"), l.t("includes_the_first_block"),
+                exact.replace("%command%", "/vm admin max_blocks")], l.t("cycle"), "#64E3DE", false, true)
         try button(ctx, view, 21, "minecraft:gold_ingot", l.t("extended_cap"), quantity(l, rules.extended, "blocks"),
-            [l.t("lore_sets_the_block_limit_cap_for_players")], adjust, "#64E3DE", false, true)
+            [l.t("lore_sets_the_block_limit_cap_for_players"), l.t("includes_the_first_block"),
+                exact.replace("%command%", "/vm admin extended_max")], l.t("cycle"), "#64E3DE", false, true)
         try button(ctx, view, 23, "minecraft:smithing_table", l.t("tool_settings"), "",
             [l.t("lore_choose_which_tools_and_materials_can_start")], l.t("open_tool_settings"), "#FFCF72")
         try button(ctx, view, 25, "minecraft:diamond_ore", l.t("block_families"), l.t("configured_count").replace("%count%", "{rules.families.len()}"),
-            [l.t("lore_choose_which_groups_can_chain"), l.t("lore_use_vm_admin_for_custom_groups").replace("%command%", "/vm admin")], l.t("open_block_families"), "#FFCF72", false, true)
+            [l.t("lore_choose_which_groups_can_chain"), l.t("lore_use_vm_admin_for_custom_groups").replace("%command%", "/vm admin help")], l.t("open_block_families"), "#FFCF72", false, true)
         try button(ctx, view, 28, "minecraft:leather_boots", l.t("hold_sneak"), switch_label(l, rules.hold_sneak),
             [l.t("lore_on_release_sneak_to_stop"), l.t("lore_off_sneak_only_to_start"), l.t("lore_always_mode_is_unaffected")], toggle)
         try button(ctx, view, 30, "minecraft:polished_deepslate", l.t("require_footing"), switch_label(l, rules.footing),
             [l.t("lore_always_protect_the_supporting_block"), l.t("off_lets_players_choose")], toggle)
         try button(ctx, view, 32, "minecraft:ancient_debris", l.t("ancient_debris"), switch_label(l, rules.ancient_debris),
             [l.t("lore_allow_a_separate_family_for_debris")], toggle)
-        try button(ctx, view, 34, "minecraft:grass_block", l.t("current_world"), switch_label(l, allows_world(rules, world)),
-            [l.t("change_world").replace("%world%", dimension), l.t("lore_use_vm_admin_for_the_world_list").replace("%command%", "/vm admin")], toggle)
+        try button(ctx, view, 34, "minecraft:grass_block", l.t("worlds"), "", [l.t("worlds_hint")], l.t("click_open"), "#FFCF72")
         try button(ctx, view, 44, "minecraft:spectral_arrow", l.t("next_page"), "",
             [l.t("lore_review_costs_and_protections")], l.t("click_to_continue"))
     } else {
@@ -2616,7 +3043,7 @@ fn owner_view(l: Language, ctx: RegionCtx, view: Inventory, rules: Rules, world:
         try button(ctx, view, 12, "minecraft:wheat", l.t("food_efficiency"), quantity(l, rules.hunger_cost, "efficiency"),
             [l.t("lore_higher_values_cost_less_food"), l.t("lore_only_applies_with_hunger_enabled")], adjust, "#64E3DE", false, true)
         try button(ctx, view, 14, "minecraft:enchanted_book", l.t("require_enchantment"), switch_label(l, rules.enchant),
-            [l.t("lore_require_the_vein_miner_enchantment_on_the")], toggle)
+            [l.t("lore_require_the_vein_miner_enchantment_on_the"), l.t("enchant_off_hint"), l.t("enchant_on_hint")], toggle)
         try button(ctx, view, 16, "minecraft:experience_bottle", l.t("instant_xp"), switch_label(l, rules.instant_xp),
             [l.t("lore_on_collect_vein_xp_immediately"), l.t("lore_mending_repairs_gear_first"), l.t("lore_off_drop_xp_orbs_normally")], toggle)
         try button(ctx, view, 19, "minecraft:shield", l.t("minimum_reserve"), reserve_label(l, rules.reserve),
@@ -2638,7 +3065,8 @@ fn owner_view(l: Language, ctx: RegionCtx, view: Inventory, rules: Rules, world:
 
 fn block_label(l: Language, id: String) -> String {
     let key = "block_{id.replace(":", "_")}"
-    if let Tag.String(custom) = l.entries.find(key) { return custom.copy() }
+    let custom = l.custom(key)
+    if not custom.is_empty() { return custom }
     var parts = List<String>()
     for part in id.replace("minecraft:", "").split("_") {
         if not part.is_empty() { parts.push("{part[0..1].to_upper_root()}{part[1..part.len()]}") }
@@ -2655,7 +3083,7 @@ fn groups_view(l: Language, ctx: RegionCtx, view: Inventory, rules: Rules, page:
     let pages = ((i32.wrap(rules.families.len()) + 11) / 12).max(1)
     let number = page - 9
     try button(ctx, view, 4, "minecraft:diamond_ore", l.t("block_families"), l.t("page_number").replace("%page%", "{number}").replace("%pages%", "{pages}"),
-        [l.t("lore_each_group_mines_together"), l.t("lore_use_vm_admin_for_custom_groups").replace("%command%", "/vm admin")], l.t("press_esc_to_close"), "#FFCF72", false, true)
+        [l.t("lore_each_group_mines_together"), l.t("lore_use_vm_admin_for_custom_groups").replace("%command%", "/vm admin help")], l.t("press_esc_to_close"), "#FFCF72", false, true)
     if rules.families.is_empty() {
         try button(ctx, view, 22, "minecraft:paper", l.t("no_groups_yet"), "", [l.t("lore_add_a_family_with_vm_admin_add").replace("%command%", "/vm admin add")], "")
     }
@@ -2685,6 +3113,40 @@ fn groups_view(l: Language, ctx: RegionCtx, view: Inventory, rules: Rules, page:
     try button(ctx, view, 36, "minecraft:arrow", l.t("server_settings"), "", [], l.t("click_to_go_back"))
 }
 
+const WORLD_PAGE: i32 = 110
+
+fn worlds_view(l: Language, ctx: RegionCtx, p: Player, view: Inventory, rules: Rules, page: i32) ! AbiError {
+    let names = try known_worlds(ctx, rules)
+    let here = try ctx.world_name(World { raw: (try ctx.player_location(p)).world })
+    let pages = ((i32.wrap(names.len()) + 11) / 12).max(1)
+    let number = page - WORLD_PAGE + 1
+    let others = if rules.worlds.contains("*") { l.t("new_worlds_on") } else { l.t("new_worlds_off") }
+    try button(ctx, view, 4, "minecraft:grass_block", l.t("worlds"), l.t("page_number").replace("%page%", "{number}").replace("%pages%", "{pages}"),
+        [l.t("worlds_hint"), others], l.t("press_esc_to_close"), "#FFCF72", false, true)
+    for i in 0..12 {
+        let index = usize.wrap((page - WORLD_PAGE) * 12 + i)
+        if index >= names.len() { break }
+        let name = names[index].copy()
+        let allowed = allows_world(rules, name)
+        let icon = if not allowed { String("minecraft:gray_dye") } else {
+            match name {
+                "minecraft:overworld" => String("minecraft:grass_block"),
+                "minecraft:the_nether" => String("minecraft:netherrack"),
+                "minecraft:the_end" => String("minecraft:end_stone"),
+                _ => String("minecraft:ender_pearl"),
+            }
+        }
+        let label = block_label(l, name)
+        var lines: List<String> = [l.t("change_world").replace("%world%", label)]
+        if name == here { lines.push(l.t("current_world")) }
+        try button(ctx, view, family_slot(i), icon, label, switch_label(l, allowed), lines, l.t("click_to_toggle"),
+            if allowed { "#64E3DE" } else { "#A7B2BC" })
+    }
+    if number > 1 { try button(ctx, view, 42, "minecraft:spectral_arrow", l.t("previous_page"), "", [], l.t("click_to_go_back")) }
+    if number < pages { try button(ctx, view, 44, "minecraft:spectral_arrow", l.t("next_page"), "", [], l.t("click_to_continue")) }
+    try button(ctx, view, 36, "minecraft:arrow", l.t("server_settings"), "", [], l.t("click_to_go_back"))
+}
+
 fn confirm_view(l: Language, ctx: RegionCtx, view: Inventory) ! AbiError {
     try button(ctx, view, 4, "minecraft:book", l.t("confirm_restore"), "",
         [l.t("lore_only_server_settings_will_change"), l.t("lore_personal_preferences_stay_saved")], l.t("press_esc_to_cancel"), "#FFCF72")
@@ -2701,6 +3163,7 @@ fn owner_click(ctx: RegionCtx, p: Player, page: i32, slot: i32, arg: String, r: 
         if page == 2 and slot == 42 { try refresh_menu(ctx, p, 1); return }
         if page == 1 and slot == 23 { try refresh_menu(ctx, p, 20); return }
         if page == 1 and slot == 25 { try refresh_menu(ctx, p, 10); return }
+        if page == 1 and slot == 34 { try refresh_menu(ctx, p, WORLD_PAGE); return }
         if page == 2 and slot == 28 { try refresh_menu(ctx, p, 60); return }
         if page == 2 and slot == 30 { try refresh_menu(ctx, p, 61); return }
         if page == 2 and slot == 25 { try refresh_menu(ctx, p, 100); return }
@@ -2715,7 +3178,6 @@ fn owner_click(ctx: RegionCtx, p: Player, page: i32, slot: i32, arg: String, r: 
                 28 => String("hold_sneak"),
                 30 => String("footing"),
                 32 => String("ancient_debris"),
-                34 => String("worlds"),
                 _ => return,
             }
         } else {
@@ -2748,6 +3210,18 @@ fn owner_click(ctx: RegionCtx, p: Player, page: i32, slot: i32, arg: String, r: 
             let index = usize.wrap((page - 10) * 12 + i)
             if index >= r.families.len() { return }
             try change_owner(ctx, p, "family", r.families[index])
+            break
+        }
+    } else if page >= WORLD_PAGE and page < WORLD_PAGE + 6 {
+        let names = try known_worlds(ctx, r)
+        if slot == 36 { try refresh_menu(ctx, p, 1); return }
+        if slot == 42 and page > WORLD_PAGE { try refresh_menu(ctx, p, page - 1); return }
+        if slot == 44 and usize.wrap((page - WORLD_PAGE + 1) * 12) < names.len() { try refresh_menu(ctx, p, page + 1); return }
+        for i in 0..12 {
+            if slot != family_slot(i) { continue }
+            let index = usize.wrap((page - WORLD_PAGE) * 12 + i)
+            if index >= names.len() { return }
+            try change_owner(ctx, p, "world", names[index])
             break
         }
     } else { return }
@@ -3235,6 +3709,10 @@ fn refresh_menu(ctx: RegionCtx, p: Player, destination: i32 = -1) ! AbiError {
         let last = 9 + ((i32.wrap(groups) + 11) / 12).max(1)
         page = page.min(last)
     }
+    if page >= WORLD_PAGE {
+        let count = (try known_worlds(ctx, try Rules.of(ctx))).len()
+        page = page.min(WORLD_PAGE - 1 + ((i32.wrap(count) + 11) / 12).max(1))
+    }
     if page != saved.page or (page >= 10 and page <= 15) or page >= 40 or saved.feature_revision != (try Features.of(ctx)).revision {
         // Reuse the frame. Clear old controls and restore the three footer
         // panes before drawing the new page in the same atomic edit.
@@ -3257,10 +3735,11 @@ fn render_menu(ctx: RegionCtx, p: Player, page: i32, view: Inventory, view_id: i
     let here = try ctx.player_location(p)
     match page {
         0 => try player_view(l, ctx, p, view, rules),
-        1 | 2 => try owner_view(l, ctx, view, rules, try ctx.world_name(World { raw: here.world }), page),
+        1 | 2 => try owner_view(l, ctx, view, rules, page),
         20 | 21 | 22 | 23 | 24 | 25 | 30 | 31 | 32 | 33 | 34 | 35 => try tool_view(l, ctx, p, view, rules, page),
         40 | 41 | 42 | 50 | 51 | 52 | 53 | 60 | 61 | 62 | 63 | 64 | 65 => try extra_view(l, ctx, p, view, page),
         100 => try confirm_view(l, ctx, view),
+        110 | 111 | 112 | 113 | 114 | 115 => try worlds_view(l, ctx, p, view, rules, page),
         _ => try groups_view(l, ctx, view, rules, page),
     }
     let saved = Menu { feature_revision: (try Features.of(ctx)).revision, view_id: view_id, page: page, revision: rules.revision, world: here.world, prefs: (try options_snapshot(ctx, p)) }
@@ -3382,6 +3861,7 @@ fn request_menu(ctx: RegionCtx, p: Player, page: i32 = 0) ! AbiError {
         body: l.t("form_personal").replace("%command%", "/vm tools") }
     if page == 0 {
         let cap = try cap_for(ctx, p, r)
+        panel.body.push_str("\n{l.t("lore_use_vm_limit_for_an_exact_number").replace("%command%", "/vm limit")}")
         token.keys = ["mode", "limit", "reserve", "footing", "feedback", "stop", "reset"]
         panel.buttons = ["{l.t("mode")} - {l.t(s.mode)}", "{l.t("block_limit")} {l.t("limit_count").replace("%count%", "{s.limit.min(cap)}").replace("%cap%", "{cap}")}",
             "{l.t("tool_reserve")} {form_reserve(l, s.reserve.max(r.reserve))}", "{l.t("footing")} - {switch_label(l, s.footing or r.footing)}",
@@ -3392,6 +3872,9 @@ fn request_menu(ctx: RegionCtx, p: Player, page: i32 = 0) ! AbiError {
         let speed = if r.instant { l.t("instant") } else { l.t("normal") }
         panel.title = "{l.name} | {l.t("server")}"
         panel.body = l.t("form_server")
+        let exact = l.t("lore_use_vm_limit_for_an_exact_number")
+        panel.body.push_str("\n{exact.replace("%command%", "/vm admin max_blocks")}")
+        panel.body.push_str("\n{exact.replace("%command%", "/vm admin extended_max")}")
         token.keys = ["enabled", "instant", "interval", "radius", "max_blocks", "extended_max", "costs", "personal"]
         panel.buttons = ["{l.t("vein_mining")} - {switch_label(l, r.enabled)}", "{l.t("break_speed")} - {speed}", "{l.t("normal_delay")}: {r.interval}",
             "{l.t("radius")}: {r.radius}", "{l.t("player_block_cap")}: {r.cap}", "{l.t("extended_cap")}: {r.extended}", l.t("costs_and_protections"), l.t("personal_settings")]
@@ -3407,9 +3890,7 @@ fn request_menu(ctx: RegionCtx, p: Player, page: i32 = 0) ! AbiError {
         panel.title = "{l.name} | {l.t("ores_and_worlds")}"
         panel.body = l.t("form_worlds").replace("%command%", "/vm admin help")
         token.keys = ["ancient_debris", "worlds", "hold_sneak", "groups", "tools", "server"]
-        let world = try ctx.world_name(World { raw: here.world })
-        let allowed = allows_world(r, world)
-        panel.buttons = ["{l.t("ancient_debris")} - {switch_label(l, r.ancient_debris)}", "{l.t("current_world")} - {switch_label(l, allowed)}",
+        panel.buttons = ["{l.t("ancient_debris")} - {switch_label(l, r.ancient_debris)}", l.t("worlds"),
             "{l.t("hold_sneak")} - {switch_label(l, r.hold_sneak)}", l.t("block_families_chest"), l.t("server_tools_chest"), l.t("server_settings")]
     }
     let pending = PendingForm { form: panel, serial: token.serial }
@@ -3487,6 +3968,7 @@ pub fn apply_form(ctx: RegionCtx, data: List<u8>) ! AbiError {
         "costs" => try request_menu(ctx, p, 2),
         "more" => try request_menu(ctx, p, 3),
         "groups" => try open_menu(ctx, p, 10),
+        "worlds" => try open_menu(ctx, p, WORLD_PAGE),
         "tools" => try open_menu(ctx, p, 20),
         _ => {
             if token.page == 0 {

@@ -93,7 +93,8 @@ class _Reader:
                     if "/vm " in rendered:
                         assert len(extra) == 2 and extra[0]["color"] == "green", line
                         assert extra[0]["text"] in ("/vm toggle", "/vm stop", "/vm help", "/vm limit",
-                                                   "/vm admin", "/vm admin add", "/vm preview"), line
+                                                   "/vm admin help", "/vm admin add", "/vm admin max_blocks",
+                                                   "/vm admin extended_max", "/vm preview"), line
                         assert extra[1]["color"] == line["color"], line
                     lore.append(rendered)
             elif component == 18:  # tooltip_display
@@ -273,9 +274,12 @@ def check_regular(c, peer):
         menu.click(36, "VeinMiner")
         menu.check(33, "Quick Commands")
         peer.send(19, _vint(menu.window))
-        peer.cmd("vm admin instant off", "veinminer admin max_blocks 64", "vm suggest")
-        peer.wait(.35)
-        assert sum(b"Requires veinminer.admin" in m for m in peer.messages) >= 3
+        # Calcite drops commands past this player's share of the plugin tick budget.
+        for command in ("vm admin instant off", "veinminer admin max_blocks 64", "vm suggest"):
+            peer.cmd(command)
+            peer.wait(.1)
+        peer.wait(3, lambda: sum(b"Requires veinminer.admin" in m for m in peer.messages) >= 3,
+                  "three admin command denials")
         for alias in ("vm", "veinminer"):
             root = f"/{alias} "
             opts = suggestions(peer, root)
@@ -333,6 +337,80 @@ def check_families(menu):
     print(f"PASS {count} unique families over {pages} spaced pages and page-local toggles", flush=True)
 
 
+def check_worlds(menu):
+    c, server, worlds = menu.client, "Server Settings", "Worlds"
+    menu.check(34, "Worlds", "")
+    menu.click(34, worlds)
+    header = menu.check(4, "Worlds", "Page 1 of 1")
+    assert "• New worlds start ON." in header, header
+    menu.spaced(1, 1, server)
+    names = ("Overworld", "The Nether", "The End")
+    for slot, name in zip(GRID, names):
+        lore = menu.check(slot, name + " - ON")
+        assert any("Current World" in row for row in lore) == (name == "Overworld"), lore
+    assert all(menu.cells[slot] is None for slot in GRID[3:])
+    # Turn one world off without touching the others or the current one.
+    menu.click(12, worlds)
+    menu.check(12, "The Nether - OFF")
+    menu.check(10, "Overworld - ON")
+    c.cmd("vm admin status")
+    c.wait(.3)
+    assert any("Excluded Worlds: minecraft:the_nether" in msg for msg in c.chat), c.chat
+    menu.click(12, worlds)
+    menu.check(12, "The Nether - ON")
+    menu.click(36, server)
+    print("PASS worlds page toggles each world and marks the current one", flush=True)
+
+
+def check_named_commands(c):
+    """Commands named in menus must open or print what the text promises."""
+    # Let the budget spent by the last test's commands recover first.
+    c.wait(1)
+    menu = _Screen(c)
+    c.handle = menu.handle
+    try:
+        for command, header in (("vm admin worlds", "Worlds"), ("vm admin world", "Worlds"),
+                                ("vm admin family", "Block Families"), ("vm admin", "Server Settings")):
+            before = menu.opens
+            c.cmd(command)
+            c.wait(4, lambda: menu.opens > before and menu.cells and menu.cells[4], command)
+            menu.check(4, header)
+            c.send(19, _vint(menu.window))
+            menu.window = None
+            c.wait(.2)
+        for command, promise in (("vm admin help", "Server Settings: /vm admin <key> <value>"),
+                                 ("vm help", "Mode: /vm mode"), ("vm admin status", "Worlds: All")):
+            c.messages.clear()
+            c.cmd(command)
+            c.wait(4, lambda: any(promise in msg for msg in c.chat), command)
+        c.wait(.25)
+        assert {"/vm admin world minecraft:the_nether", "/vm admin world minecraft:the_end"} <= suggestions(c, "/vm admin world ")
+        c.messages.clear()
+        c.cmd("vm admin world minecraft:nowhere")
+        c.wait(4, lambda: any("Unknown world minecraft:nowhere." in msg for msg in c.chat), "unknown world")
+        # The current world really stops and starts chaining.
+        c.setup()
+        # One at a time: the host drops commands past the player's budget.
+        c.wait(.3)
+        c.cmd("vm mode always")
+        c.wait(.3)
+        c.cmd("vm admin world minecraft:overworld")
+        c.wait(.3)
+        c.fixture()
+        c.dig()
+        c.result("world turned off", 1)
+        c.cmd("vm admin world minecraft:overworld")
+        c.wait(.3)
+        c.fixture()
+        c.dig()
+        c.result("world turned back on", 3)
+        print("PASS commands named in menus do what the text says", flush=True)
+    finally:
+        c.handle = menu.forward
+        c.cmd("vm admin reset", "vm reset")
+        c.verify("")
+
+
 def check_chests(c):
     """Requires default server rules, an idle player and veinminer.admin."""
     personal, server = "VeinMiner", "Server Settings"
@@ -384,6 +462,14 @@ def check_chests(c):
         menu.spaced(1, 2, "Personal Settings")
         assert all(menu.cells[slot] for slot in GRID)
         menu.check(10, "Vein Mining - ON")
+        menu.check(16, "Search Radius", "- 16 Blocks.")
+        menu.check(19, "Player Block Cap", "- 32 Blocks.")
+        menu.check(21, "Extended Cap", "- 32 Blocks.")
+        # Large ranges use common totals. Wrap at the upper bound in both directions.
+        menu.click(21, server)
+        menu.check(21, "Extended Cap", "- 40 Blocks.")
+        menu.click(21, server, button=1)
+        menu.check(21, "Extended Cap", "- 32 Blocks.")
         menu.check(12, "Break Speed - Instant", "")
         menu.unchanged(11)
         for value in ("Normal", "Instant"):
@@ -422,7 +508,15 @@ def check_chests(c):
         assert suggestions(c, "/vm admin instant_xp ") == {"/vm admin instant_xp on", "/vm admin instant_xp off"}
         assert suggestions(c, "/vm admin ho") == {"/vm admin hold_sneak", "/vm admin hoes"}
         assert suggestions(c, "/vm admin hold_sneak ") == {"/vm admin hold_sneak on", "/vm admin hold_sneak off"}
-        print("PASS live owner suggestions, aliases, toggles and Sneak lore", flush=True)
+        for key in ("max_blocks", "extended_max"):
+            command = "/vm admin " + key + " "
+            assert {command + "1000", command + "2000"} <= suggestions(c, command)
+            # The upper bound stops 2001-2009. Vanilla omits a suggestion that
+            # already matches the typed text, so complete it from a prefix.
+            assert suggestions(c, command + "200") == {command + "2000"}
+            assert not suggestions(c, command + "2001")
+        assert "/vm admin radius 16" in suggestions(c, "/vm admin radius ")
+        print("PASS live owner suggestions, aliases, cap boundaries, toggles and Sneak lore", flush=True)
         c.cmd("vm admin max_blocks 12")
         c.wait(.2)
         # Old snapshot must refresh without toggling the requested speed.
@@ -432,12 +526,16 @@ def check_chests(c):
         menu.click(19, server)
         menu.check(19, "Player Block Cap", "- 13 Blocks.")
         c.cmd("vm admin status")
-        c.wait(.3)
-        assert any("Player Block Cap: 13 | Extended Cap: 32" in msg for msg in c.chat)
-        menu.click(34, server)
-        menu.check(34, "Current World - OFF")
-        menu.click(34, server)
-        menu.check(34, "Current World - ON")
+        c.wait(4, lambda: any("Player Block Cap: 13 | Extended Cap: 32" in msg for msg in c.chat), "changed cap in status")
+        c.cmd("vm admin extended_max 2000")
+        c.wait(.2)
+        menu.click(21, server)  # refresh the stale menu
+        menu.check(21, "Extended Cap", "- 2000 Blocks.")
+        menu.click(21, server)
+        menu.check(21, "Extended Cap", "- 2 Blocks.")
+        menu.click(21, server, button=1)
+        menu.check(21, "Extended Cap", "- 2000 Blocks.")
+        check_worlds(menu)
         print("PASS stale click rejected, command/menu sync and world exclusion", flush=True)
         check_families(menu)
         menu.click(44, server)

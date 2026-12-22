@@ -5,6 +5,7 @@ import re
 import runpy
 import struct
 import sys
+import tomllib
 
 tests = Path(__file__).parent
 features = runpy.run_path(str(tests / "features.py"))
@@ -12,7 +13,7 @@ api = features["api"]
 LIMITS = [32, 16, 16, 32, 32, 16, 32, 16, 32, 16]
 
 
-def audit_harvests(path):
+def audit_harvests(path, extended):
     log = path.read_text(errors="replace")
     assert "Plugin Host/ERROR" not in log and "time budget" not in log
     groups = defaultdict(set)
@@ -23,11 +24,12 @@ def audit_harvests(path):
         assert (secondary == "true") == (op != origin) == bool(groups[origin])
         seen.add(op)
         groups[origin].add((x, y, z))
-    assert [len(g) for g in groups.values()] == LIMITS + [3, 2, 1]
+    expected = LIMITS + ([5, 2, 3] if extended else [3, 2, 1])
+    assert [len(g) for g in groups.values()] == expected, groups
     print(f"PASS {len(seen)} unique successful operations with no duplicated positions per vein")
 
 
-def check(c):
+def check(c, extended):
     c.setup()
     c.cmd("vm admin reset", "vm reset", "vm admin instant_xp on", "vm preview on",
           "vm stats on", "attribute @s minecraft:block_break_speed base set 1024")
@@ -56,8 +58,8 @@ def check(c):
                 assert totals[:4] == [1, count, count, count - 1] and totals[5] == count, totals
                 assert 3 * count <= totals[4] <= 7 * count
         print("PASS 10 dense veins with Auto Preview, Instant XP, actual wear and recorded totals")
-        # The +Z branch comes first and lies beyond reach. Its -Z sibling
-        # must still mine, without traversing or retrying the missed block.
+        # +Z is discovered before -Z. Only the origin grant permits +Z.
+        # A failed branch must not block an independently reachable sibling.
         c.cmd("fill 6 100 6 9 103 9 air")
         c.fixture()
         c.cmd("fill 7 100 8 9 100 8 air", "fill 8 100 8 8 100 12 diamond_ore")
@@ -66,23 +68,25 @@ def check(c):
         c.dig((8, 100, 10))
         c.wait(1.5)
         print([s for s in c.chat if "Blocks Mined:" in s], flush=True)
+        count, reason = (5, "Complete") if extended else (3, "Out of Reach")
+        far = "air" if extended else "diamond_ore"
         c.verify("if block 8 100 8 air if block 8 100 9 air if block 8 100 10 air "
-                 "if block 8 100 11 diamond_ore if block 8 100 12 diamond_ore",
-                 "if items entity @s weapon.mainhand diamond_pickaxe[minecraft:damage=3]")
-        assert "VeinMiner | Blocks Mined: 3 | Out of Reach" in c.chat
-        print("PASS reachable sibling completes after an out-of-reach branch")
+                 f"if block 8 100 11 {far} if block 8 100 12 {far}",
+                 f"if items entity @s weapon.mainhand diamond_pickaxe[minecraft:damage={count}]")
+        assert f"VeinMiner | Blocks Mined: {count} | {reason}" in c.chat, c.chat
+        print(f"PASS independent forks with mine_from_origin={extended}", flush=True)
         c.cmd("vm limit 2", "item replace entity @s weapon.mainhand with diamond_pickaxe",
               "fill 8 100 8 8 100 12 diamond_ore")
         c.verify("if block 8 100 10 diamond_ore")
         c.messages.clear()
         c.dig((8, 100, 10))
         c.wait(2, lambda: "VeinMiner | Blocks Mined: 2 | Limit Reached" in c.chat, "two-block fork")
-        c.verify("if block 8 100 8 diamond_ore if block 8 100 9 air if block 8 100 10 air "
-                 "if block 8 100 11 diamond_ore if block 8 100 12 diamond_ore",
+        near = "diamond_ore" if extended else "air"
+        c.verify(f"if block 8 100 8 diamond_ore if block 8 100 9 {near} if block 8 100 10 air "
+                 f"if block 8 100 11 {far} if block 8 100 12 diamond_ore",
                  "if items entity @s weapon.mainhand diamond_pickaxe[minecraft:damage=2]")
-        print("PASS a range miss does not consume the last available slot")
-        # Stock API 1.5 checks the player's current reach. Move after the
-        # direct harvest but before the first delayed request.
+        print("PASS only the first eligible target consumes the remaining slot")
+        # Move after the direct harvest but before the first delayed request.
         c.sneak(False)
         c.cmd("vm admin instant off", "vm admin interval 20", "vm limit 32",
               "vm mode always", "fill 8 99 1 8 99 3 stone")
@@ -97,11 +101,12 @@ def check(c):
             c.send(31, struct.pack(">dddffB", 8.5, 100., 5.5 - step * .30, 0., 20., 1))
             c.send(13)  # client_tick_end, one position per client tick
             c.wait(.05)
-        c.verify("if entity @s[x=8.5,y=100,z=1.6,distance=..0.3]")
-        c.wait(3, lambda: "VeinMiner | Blocks Mined: 1 | Out of Reach" in c.chat, "walk away")
-        c.verify("if block 8 100 8 diamond_ore if block 9 100 8 diamond_ore",
-                 "if items entity @s weapon.mainhand diamond_pickaxe[minecraft:damage=1]")
-        print("PASS stock Calcite rechecks live reach after moving away")
+        c.verify("if entity @s[x=8.5,y=100,z=1.6,distance=..0.3] if block 8 100 8 diamond_ore")
+        count = 3 if extended else 1
+        c.wait(3, lambda: f"VeinMiner | Blocks Mined: {count} | {reason}" in c.chat, "walk away")
+        c.verify(f"if block 8 100 8 {far} if block 9 100 8 {far}",
+                 f"if items entity @s weapon.mainhand diamond_pickaxe[minecraft:damage={count}]")
+        print(f"PASS moving outside ordinary reach with mine_from_origin={extended}")
     finally:
         c.sneak(False)
         c.cmd("tp @s 8.5 100 5.5 0 20", "fill 8 99 1 8 99 3 air",
@@ -113,7 +118,11 @@ if __name__ == "__main__":
     props = (tests.parent/"build/fixture/server.properties").read_text().splitlines()
     if "--disposable" not in sys.argv or not {"server-ip=127.0.0.1", "server-port=25579", "online-mode=false"}.issubset(props):
         raise SystemExit("Requires the local disposable fixture")
+    grants = tests.parent / "build/fixture/plugins/capabilities.toml"
+    allowed = tomllib.loads(grants.read_text("utf8"))["plugins"]["veinminer"]["grant"]
+    assert "mine_as_player" in allowed
+    extended = "mine_from_origin" in allowed
     with api["closing"](api["Client"](25579)) as player:
         player.join()
-        check(player)
-    audit_harvests(tests.parent / "build/live.log")
+        check(player, extended)
+    audit_harvests(tests.parent / "build/live.log", extended)

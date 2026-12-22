@@ -9,7 +9,22 @@ ui = runpy.run_path(str(tests / "chest.py"))
 features = runpy.run_path(str(tests / "features.py"))
 
 
+def walls(c, material):
+    # Ordinary orbs can roll off the small platform and fall out of reach.
+    c.cmd(*(f"fill {box} {material}" for box in (
+        "4 99 3 4 103 12", "13 99 3 13 103 12", "5 99 3 12 103 3", "5 99 12 12 103 12")))
+    c.verify("")
+
+
 def diamond_mending(c, instant_xp):
+    walls(c, "barrier")
+    try:
+        diamond_cases(c, instant_xp)
+    finally:
+        walls(c, "air")
+
+
+def diamond_cases(c, instant_xp):
     for speed in ("on", "off"):
         c.cmd("vm admin instant " + speed)
         for damage in (100, 0):

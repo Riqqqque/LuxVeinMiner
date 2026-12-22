@@ -17,7 +17,7 @@ expect = msg["expect"]
 def reload_language(c):
     log = base / "live.log"
     start = log.stat().st_size
-    c.cmd("calcite plugin reload veinminer")
+    c.cmd("plugin reload veinminer")
     c.wait(10, lambda: b"Language scan complete" in log.read_bytes()[start:], "language reload")
     c.wait(.15)
     return log.read_bytes()[start:]
@@ -117,6 +117,17 @@ def check(c):
         reload_language(c)
         es = tomllib.loads((folder / "es_es.toml").read_text(encoding="utf8"))
         expect(c, "vm status", es["mode"] + ": " + es["always"])
+        path = folder / "es_es.toml"
+        original[path] = path.read_bytes()
+        edited = original[path].decode("utf8").replace(f'mode = "{es["mode"]}"', 'mode = "Estilo"', 1)
+        assert edited.encode("utf8") != original[path]
+        path.write_bytes(edited.encode("utf8"))
+        reload_language(c)
+        expect(c, "vm status", "Estilo: " + es["always"])
+        path.write_bytes(original[path])
+        reload_language(c)
+        expect(c, "vm status", es["mode"] + ": " + es["always"])
+        print("PASS edited one line of a shipped translation, then restored the shipped file", flush=True)
         settings.write_text('locales = ["en_us","../world"]\n', encoding="utf8")
         assert b"Keeping previous language settings" in reload_language(c)
         expect(c, "vm status", es["mode"] + ": " + es["always"])

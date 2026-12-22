@@ -30,7 +30,7 @@ def reload_unchanged(c):
             f.seek(offset)
             return b"[veinminer] Lux VeinMiner ready." in f.read()
 
-    c.cmd("calcite plugin reload veinminer")
+    c.cmd("plugin reload veinminer")
     c.wait(8, loaded, "unchanged policy reload")
 
 

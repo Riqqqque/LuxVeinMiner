@@ -1,4 +1,4 @@
-# VeinMiner appearance. Save as UTF-8 and run /calcite plugin reload veinminer.
+# VeinMiner appearance. Save as UTF-8 and run /plugin reload veinminer.
 # The display name can contain spaces. It never changes /vm or permission names.
 display_name = "VeinMiner"
 

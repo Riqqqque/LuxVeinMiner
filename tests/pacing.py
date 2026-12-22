@@ -33,7 +33,7 @@ if __name__ == "__main__":
     with api["closing"](api["Client"](25579)) as player:
         player.join()
         player.setup()
-        player.cmd("vm admin reset", "vm reset", "vm mode always", "attribute @s minecraft:block_break_speed base set 1024")
+        player.cmd("vm admin reset", "vm reset", "vm limit 16", "vm mode always", "attribute @s minecraft:block_break_speed base set 1024")
         trial(player, True, 6)
         trial(player, False, 6)
         for n in [6, 16]:

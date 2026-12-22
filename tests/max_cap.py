@@ -1,4 +1,4 @@
-"""Optional 64-block boundary check on the dedicated disposable fixture."""
+"""Optional 64-block multi-ticket stats check on the dedicated disposable fixture."""
 from pathlib import Path
 import runpy
 import sys

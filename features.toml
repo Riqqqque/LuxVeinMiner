@@ -1,5 +1,5 @@
 # VeinMiner | Optional features
-# Edit plugins/veinminer/files/features.toml, then /calcite plugin reload veinminer.
+# Edit plugins/veinminer/files/features.toml, then /plugin reload veinminer.
 # A changed file replaces feature overrides. Mining rules change only on preset confirmation.
 languages = true
 statistics = true
@@ -19,6 +19,7 @@ volume = 65                    # 0 to 100 percent
 pitch = 130                    # 50 to 200 percent
 
 # Presets only change the eight listed mining settings.
+# Both caps count the first block and accept 2 to 2000.
 # Keep extended_max at least max_blocks. Reserve can be 0, 1, 3 or 5.
 [survival]
 max_blocks = 32
